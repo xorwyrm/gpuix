@@ -33,6 +33,27 @@ GPUI call makes it safe.
 Prefer the smallest translation. Fewer moving parts is more important than matching any
 other framework's behaviour.
 
+## No hooks unless the value is reactive
+
+Do not add a hook to `@gpuix/react` or a primitive to `@gpuix/solid` unless the
+value changes over time and the component must re-render when it does
+(`useWindowSize`, `useWindowInsets`). A value that is fixed once the window
+opens is a plain exported function, like `isTerminal()`. Apps and examples
+follow the same rule: no `useState`, `useMemo`, or custom hook for a value that
+a plain call or constant gives.
+
+## Built-in element names never contain `-`
+
+Names with a `-` belong to elements other crates add with
+`register_custom_element`, like DOM custom elements. `virtual-list` is the only
+exception and is reserved in `RESERVED_ELEMENT_TYPES`. A new built-in with a `-`
+can break an app that already registered that name.
+
+Other crates compile against the public custom element API: `CustomElement`,
+`CustomRenderContext`, `custom_surface`, `register_custom_element`, and
+`EventPayload`. After you change any of them, run
+`cd example-rust-native-element && bun run test`.
+
 ## Built-in components follow Base UI
 
 Headless controls in `@gpuix/react` and `@gpuix/solid` (`select`, `combobox`,
@@ -44,11 +65,24 @@ For Select, `items` on Root is optional. It is only a label lookup for
 mounted `SelectItem` children. Do not walk `child.type`. Do not require `items`
 for the menu to work.
 
+## React and Solid stay in sync
+
+`@gpuix/react` and `@gpuix/solid` must expose the **same features**. When you
+add or change a feature in one adapter, do the same in the other in the same
+change: elements, props, events, components (`Select`, `Combobox`, `Tooltip`),
+reactive values (`useWindowSize` ↔ its Solid primitive), renderer options,
+testing and automation helpers.
+
+Put shared logic in `@gpuix/native` (see [Shared JavaScript runtime](#shared-javascript-runtime))
+so each adapter only adds its framework glue. Add tests and README docs for
+both adapters. If a feature cannot exist in one framework, say why in the
+README and the changeset.
+
 ## Project Goal
 
 GPUIX enables building **native GPU-accelerated desktop applications** using
 **React or Solid and TypeScript**, powered by
-[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (Zed's
+[GPUI](https://github.com/zed-industries/gpui) (Zed's
 rendering framework).
 
 Instead of Electron/web rendering, your React components render directly to the GPU via Metal/Vulkan.
@@ -147,6 +181,10 @@ React and Solid keep only framework scheduling, context, JSX integration, and
 components. React preserves its public testing and automation subpaths as thin
 adapters or re-exports. Do not copy shared runtime code back into an adapter.
 
+`@gpuix/native/runtime` owns the desktop pump. On macOS it wakes on GPUI's
+display link, with a 100 ms fallback when no wake arrives. `tick()` must stay
+non-blocking so Node.js and Bun I/O can run. Explicit `frameMs` uses timer polling.
+
 The native package is ESM-first. Generate `index.js` with
 `napi build --platform --esm --js index.js`. `index.cjs` exists only for the
 documented Hermes CJS runtime. Keep both loaders beside the `.node` file.
@@ -183,6 +221,9 @@ gpuix/
 │   │   ├── Cargo.toml
 │   │   └── build.rs
 │   │
+│   ├── gpui-terminal/          # GPUI platform for kitty-graphics terminals
+│   │                           # (`terminal: true`), standalone Rust crate
+│   │
 │   ├── react/                  # React reconciler
 │       ├── src/
 │       │   ├── index.ts        # Public exports
@@ -203,6 +244,10 @@ gpuix/
 ├── examples/
 │   ├── package.json            # Workspace package for examples
 │   └── counter.tsx             # Example React app
+│
+├── example-rust-native-element/ # Crate that adds <rust-greeting> from Rust
+│   ├── src/lib.rs              # CustomElement + register_custom_element
+│   └── greeting.test.tsx       # e2e: builds the addon, paints, clicks
 │
 └── AGENTS.md                   # This file
 ```
@@ -412,6 +457,20 @@ it. `custom_surface` in `custom_elements/mod.rs` does this for you.
 
 ## Bounds: a container uses a tracker, a leaf uses `on_painted`
 
+`BOUNDS` is thread-local to the painting thread. On Windows and Linux that is
+the UI thread, not JS, so `GpuixView` also publishes each finished frame (bounds
+and viewport) into a `SharedPaintedFrame` that `GpuixRenderer` reads from the
+JS thread. A read must never become a `UiCommand`: it would force a frame, and
+it would time out while a Windows file dialog blocks the UI thread. The
+publisher is a `deferred` canvas with `usize::MAX` priority so it paints after
+`<anchored>` and every other deferred draw. Keep that priority, or deferred
+bounds are missing from the snapshot.
+
+The `forceRender` argument on the bounds and size reads calls
+`render_window_now` (`window.draw` plus `present_cached_frame`) on the thread
+that owns the window, then reads. It is the same on every OS. Never route a
+default read through it.
+
 `getByTestId(..).click()` needs a recorded box. Two mechanisms, both required:
 
 - **Containers** (`<div>`, `<text>`, `<code>`, `<diff>`, `<markdown>`, `<input>`)
@@ -480,6 +539,18 @@ replaced it with a `<textarea>` because a single-line input strips newlines from
 an assigned value and desynchronises the mirror from the document. Our
 tag-qualified selector was never updated, so after that submodule bump every
 browser keystroke failed. A tag-qualified selector will do it again.
+
+## Terminal mode swaps the platform, not the renderer
+
+`terminal: true` (or `GPUIX_TERMINAL=1`) runs the same `GpuixView` on
+`gpui_terminal` (`packages/gpui-terminal`), a GPUI platform crate that paints
+with the kitty graphics protocol. It lives in GPUIX, not in the Zed fork. Only
+the offscreen Metal and wgpu readback it calls are fork changes. On macOS it
+replaces `MacPlatform` inside the embedded path (`EmbeddedPlatform` in
+`renderer.rs`), so `tick()` and the frame wake hook work
+unchanged. On Linux it replaces `gpui_platform::application()` on the
+`gpuix-ui` thread. Do not add terminal branches to individual napi methods.
+Details and traps: [docs/terminal-renderer.md](./docs/terminal-renderer.md).
 
 ## Virtualized React children re-enter through `cx.processor`
 
@@ -843,7 +914,7 @@ locally with `bun publish` in `disktree/` from a clean checkout of `main`.
 the `@gpuix/native` and `@gpuix/react` versions in the repo are already on npm,
 because `workspace:^` becomes a range on those versions.
 
-`.github/workflows/ci.yml` builds `@gpuix/native` for **one target per OS**,
+`.github/workflows/ci.yml` builds `@gpuix/native` for **four native targets**,
 uploads the `.node` artifacts, then the `publish` job downloads them, runs
 `napi create-npm-dirs` + `napi artifacts`, and publishes `@gpuix/native`,
 `@gpuix/react`, and `@gpuix/solid`. The independent `publish-cli` job tests and
@@ -854,9 +925,12 @@ publishes `@gpuix/cli` without waiting for native platform tests.
 | macOS | `aarch64-apple-darwin` | Metal | `test-support` |
 | Linux | `x86_64-unknown-linux-gnu` | Vulkan / wgpu | `--no-default-features` |
 | Windows | `x86_64-pc-windows-msvc` | Direct3D | `test-support` |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | Direct3D | `test-support` |
 
-Every extra target is a full gpui build, and gpui is most of the wall clock here,
-so the matrix carries the architecture each OS is mostly used on and nothing else.
+Windows ARM64 builds on `windows-11-arm`, with Visual Studio's ARM64 Clang on
+`PATH` for `ring`. The Windows test job runs the same binding, renderer, React,
+Solid, and example checks on x64 and ARM64. Publishing waits for both.
+Every extra target is a full gpui build, and gpui is most of the wall clock here.
 **The matrix and `napi.targets` in `packages/native/package.json` must list the
 same set.** A target in one and not the other means the published loader looks for
 a platform package that CI never built. Add a target back when someone asks for it.
@@ -917,6 +991,13 @@ gh release create '@gpuix/solid@0.5.0' --title '@gpuix/solid@0.5.0' \
 ```
 
 4. CI publishes npm, then uploads `example-chat-*` to the React release with `--clobber`
+5. **Always deploy the website** once the npm publish succeeds. Never skip it.
+   The site renders `README.md` and the changelog, and hosts the browser chat
+   example, so it is stale until you deploy:
+
+```bash
+cd website && bun run deploy:prod
+```
 
 **Each adapter gets its own GitHub release**, because a Solid user never installs
 React and will not look under a React tag. Native has no release: users reach it
@@ -1247,7 +1328,8 @@ belong in README. This list is only the remaining engineering work.
 - [x] `highlight` prop: search matches and explicit ranges
 - [x] Headless Select, Combobox, Tooltip
 - [x] `setWindowTitle`
-- [x] Native window controls (`minimizeWindow`, `zoomWindow`, `toggleFullscreen`)
+- [x] Clipboard text (`writeToClipboard` / `readFromClipboard`)
+- [x] Native window controls (`minimizeWindow`, `zoomWindow`, `toggleFullscreen`, `resizeWindow`, `isFullscreen`)
 - [x] Window chrome (`titlebarTransparent`, `windowBackground`, traffic-light position)
 - [x] macOS menu bar (`crate::app_menu`, `appName`)
 - [x] Background launch (`focus`, `show`, `activateWindow`)
@@ -1268,7 +1350,7 @@ belong in README. This list is only the remaining engineering work.
 
 #### Low Priority
 
-- [ ] **Window resize** - expose GPUI's runtime resize API
+- [x] **Window resize** - `resizeWindow` maps to GPUI's `Window::resize`
 - [ ] **Multiple windows** - Support multiple GPUI windows
 - [x] **JS remount** - `render()` plus `bun --hot` remounts the React tree on the same window
 - [x] **React Refresh in the browser** - `bun run web` keeps `useState` across saves
@@ -1293,6 +1375,10 @@ cd examples && bun run test
 
 # Starter todo app, driven through the automation client
 cd example-app && bun run test
+
+# A separate crate registers <rust-greeting> via register_custom_element.
+# Builds its own addon with cargo, then loads it with NAPI_RS_NATIVE_LIBRARY_PATH
+cd example-rust-native-element && bun run test
 
 # Chat and timeline draw / chrome regressions (excluded from the default run)
 cd examples && bun run test:perf
@@ -1402,7 +1488,7 @@ you record a sidebar open/close, not a screen recorder.
 
 ## Related Projects
 
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) - Zed's GPU UI framework
+- [GPUI](https://github.com/zed-industries/gpui) - Zed's GPU UI framework
 - [opentui](https://github.com/anomalyco/opentui) - Terminal UI with React (reconciler reference)
 - [create-gpui-app](https://github.com/zed-industries/create-gpui-app) - Official GPUI starter template
 - [react-reconciler](https://github.com/facebook/react/tree/main/packages/react-reconciler) - React's custom renderer API

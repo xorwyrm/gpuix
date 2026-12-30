@@ -2503,6 +2503,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_terminal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "flate2",
+ "futures",
+ "gpui",
+ "gpui_macos",
+ "gpui_wgpu",
+ "libc",
+ "log",
+ "metal",
+ "objc",
+ "parking_lot",
+ "raw-window-handle",
+ "smol",
+ "uuid",
+]
+
+[[package]]
 name = "gpui_util"
 version = "0.1.0"
 dependencies = [
@@ -2588,7 +2609,7 @@ dependencies = [
 
 [[package]]
 name = "gpuix-native"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2601,10 +2622,12 @@ dependencies = [
  "gpui",
  "gpui_macos",
  "gpui_platform",
+ "gpui_terminal",
  "http_client",
  "image",
  "js-sys",
  "log",
+ "memchr",
  "mimalloc",
  "minisign-verify",
  "napi",
@@ -2625,7 +2648,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "time",
+ "ttf-parser",
  "two-face",
+ "unicode-properties",
  "unicode-segmentation",
  "url",
  "wasm-bindgen",

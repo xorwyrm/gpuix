@@ -1,6 +1,6 @@
 {
   "name": "@gpuix/native",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./index.js",
@@ -34,6 +34,11 @@
       "import": "./dist/cpu-throttle.js",
       "default": "./dist/cpu-throttle.js"
     },
+    "./idle-gc": {
+      "types": "./dist/idle-gc.d.ts",
+      "import": "./dist/idle-gc.js",
+      "default": "./dist/idle-gc.js"
+    },
     "./runtime": {
       "types": "./dist/runtime.d.ts",
       "import": "./dist/runtime.js",
@@ -45,7 +50,8 @@
     "targets": [
       "aarch64-apple-darwin",
       "x86_64-unknown-linux-gnu",
-      "x86_64-pc-windows-msvc"
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
     ]
   },
   "repository": {

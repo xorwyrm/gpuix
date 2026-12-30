@@ -8,10 +8,7 @@
 //!   const renderer = new GpuixRenderer(eventCallback)
 //!   renderer.init({ title: 'My App', width: 800, height: 600 })
 //!   renderer.applyBatch(json)             // one atomic React commit
-//!   setTimeout(function loop() {         // macOS pumps AppKit; Win/Linux polls UI thread
-//!     if (!renderer.tick()) process.exit(0)
-//!     setTimeout(loop, 8)
-//!   })
+//!   startFrameLoop(renderer)             // macOS wakes on vsync; Win/Linux polls UI thread
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use futures::channel::oneshot;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
@@ -27,7 +24,6 @@ use napi::JsDeferred;
 use napi_derive::napi;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-#[cfg(any(target_os = "macos", target_family = "wasm"))]
 use std::rc::Rc;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,9 +88,9 @@ pub(crate) fn parse_font_weight(value: &crate::style::FontWeightValue) -> gpui::
 
 /// Abstracted event callback shared by desktop, browser, and test renderers.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) type EventCallback = Arc<dyn Fn(EventPayload) + Send + Sync>;
+pub type EventCallback = Arc<dyn Fn(EventPayload) + Send + Sync>;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) type EventCallback = Rc<dyn Fn(EventPayload)>;
+pub type EventCallback = Rc<dyn Fn(EventPayload)>;
 
 fn raw_dimension_u32(value: f64, label: &str) -> std::result::Result<u32, String> {
     if !value.is_finite() || value <= 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
@@ -122,9 +118,55 @@ pub(crate) fn to_element_id(id: f64) -> Result<u64> {
     raw_element_id(id).map_err(Error::from_reason)
 }
 
+/// The platform GPUI runs on when the Node thread pumps it. A terminal window
+/// needs no AppKit, but it uses the same embedded shape: `tick()` pumps it and
+/// the wake hook tells JS when to tick.
+#[cfg(target_os = "macos")]
+enum EmbeddedPlatform {
+    Mac(Rc<gpui_macos::MacPlatform>),
+    Terminal(Rc<gpui_terminal::TerminalPlatform>),
+}
+
+#[cfg(target_os = "macos")]
+impl EmbeddedPlatform {
+    fn platform(&self) -> Rc<dyn gpui::Platform> {
+        match self {
+            Self::Mac(platform) => platform.clone(),
+            Self::Terminal(platform) => platform.clone(),
+        }
+    }
+
+    fn pump_events(&self) -> bool {
+        match self {
+            Self::Mac(platform) => platform.pump_events(),
+            Self::Terminal(platform) => platform.pump_events(),
+        }
+    }
+
+    fn set_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        match self {
+            Self::Mac(_) => gpui_macos::set_frame_wake_hook(hook),
+            Self::Terminal(platform) => platform.set_wake_hook(hook),
+        }
+    }
+}
+
+/// `WindowOptions.terminal`, else `GPUIX_TERMINAL=1`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "freebsd"
+))]
+fn terminal_requested(options: &WindowOptions) -> bool {
+    options
+        .terminal
+        .unwrap_or_else(|| std::env::var("GPUIX_TERMINAL").is_ok_and(|value| value == "1"))
+}
+
 thread_local! {
     #[cfg(target_os = "macos")]
-    static MAC_PLATFORM: RefCell<Option<Rc<gpui_macos::MacPlatform>>> = const { RefCell::new(None) };
+    static EMBEDDED_PLATFORM: RefCell<Option<EmbeddedPlatform>> = const { RefCell::new(None) };
     #[cfg(target_os = "macos")]
     static GPUI_APP: RefCell<Option<gpui::ApplicationHandle>> = const { RefCell::new(None) };
     #[cfg(target_os = "macos")]
@@ -213,6 +255,17 @@ pub(crate) fn queue_virtual_list_scroll(id: u64, index: usize, offset_in_item: f
     });
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn window_content_size(width: f64, height: f64) -> Result<gpui::Size<gpui::Pixels>> {
+    let valid = |value: f64| value > 0.0 && (value as f32).is_finite();
+    if !valid(width) || !valid(height) {
+        return Err(Error::from_reason(format!(
+            "resizeWindow needs a positive, finite width and height, got {width}x{height}"
+        )));
+    }
+    Ok(gpui::size(gpui::px(width as f32), gpui::px(height as f32)))
+}
+
 fn parse_debug_frame_overlay_mode_str(
     mode: &str,
 ) -> std::result::Result<gpui::DebugFrameOverlayMode, String> {
@@ -276,6 +329,21 @@ pub(crate) fn debug_frame_overlay_stats_js(
     }
 }
 
+/// Draw one frame now and present it, so paint-recorded state (bounds, the
+/// published frame) is current when this returns. The platform frame loop
+/// would draw it a tick later; a forced read cannot wait for that.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn render_window_now<C: gpui::AppContext>(
+    window: gpui::AnyWindowHandle,
+    cx: &mut C,
+) -> anyhow::Result<()> {
+    window.update(cx, |_root, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        window.present_cached_frame();
+    })
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
 fn recv_ui_response<T>(receiver: std::sync::mpsc::Receiver<T>, operation: &str) -> Result<T> {
     match receiver.recv_timeout(Duration::from_secs(2)) {
@@ -290,6 +358,17 @@ fn recv_ui_response<T>(receiver: std::sync::mpsc::Receiver<T>, operation: &str) 
 }
 
 #[cfg(target_os = "macos")]
+fn with_app<R>(update: impl FnOnce(&mut gpui::App) -> R) -> Result<R> {
+    GPUI_APP.with(|app| {
+        let app = app.borrow();
+        let app = app
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("GPUI application is not initialized"))?;
+        Ok(app.update(update))
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn update_window<R>(
     update: impl FnOnce(&mut GpuixView, &mut gpui::Window, &mut gpui::Context<GpuixView>) -> R,
 ) -> Result<R> {
@@ -297,17 +376,11 @@ fn update_window<R>(
         .with(|window| *window.borrow())
         .ok_or_else(|| Error::from_reason("GPUI window is not initialized"))?;
 
-    GPUI_APP.with(|app| {
-        let app = app.borrow();
-        let app = app
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("GPUI application is not initialized"))?;
-        app.update(|cx| {
-            window
-                .update(cx, update)
-                .map_err(|error| Error::from_reason(error.to_string()))
-        })
-    })
+    with_app(|cx| {
+        window
+            .update(cx, update)
+            .map_err(|error| Error::from_reason(error.to_string()))
+    })?
 }
 
 #[cfg(target_os = "macos")]
@@ -399,7 +472,12 @@ enum UiCommand {
     MinimizeWindow,
     ZoomWindow,
     ToggleFullscreen,
+    ResizeWindow(gpui::Size<gpui::Pixels>),
+    IsFullscreen {
+        response: SyncSender<bool>,
+    },
     SetWindowTitle(String),
+    UpdateApp(Box<dyn FnOnce(&mut gpui::App) + Send>),
     PromptForPaths {
         options: gpui::PathPromptOptions,
         deferred: PathPromptDeferred,
@@ -441,6 +519,10 @@ enum UiCommand {
         bytes: Vec<u8>,
         response: SyncSender<std::result::Result<(), String>>,
     },
+    RegisterFont {
+        bytes: Vec<u8>,
+        response: SyncSender<std::result::Result<(), String>>,
+    },
     GetScrollOffset {
         id: u64,
         response: SyncSender<Option<[f64; 2]>>,
@@ -449,15 +531,11 @@ enum UiCommand {
         id: u64,
         response: SyncSender<Option<[f64; 3]>>,
     },
-    GetAutomationBounds {
-        response: SyncSender<HashMap<u64, crate::automation::ElementBounds>>,
-    },
     GetWindowSize {
         response: SyncSender<WindowSize>,
     },
-    GetElementBounds {
-        id: u64,
-        response: SyncSender<Option<crate::automation::ElementBounds>>,
+    RenderNow {
+        response: SyncSender<()>,
     },
     FocusElement(u64),
     FocusNext,
@@ -527,11 +605,23 @@ async fn run_ui_commands(
             UiCommand::ToggleFullscreen => {
                 window.update(cx, |_view, window, _cx| window.toggle_fullscreen())
             }
+            UiCommand::ResizeWindow(size) => {
+                window.update(cx, move |_view, window, _cx| window.resize(size))
+            }
+            UiCommand::IsFullscreen { response } => {
+                window.update(cx, move |_view, window, _cx| {
+                    response.send(window.is_fullscreen()).ok();
+                })
+            }
             UiCommand::SetWindowTitle(title) => window.update(cx, move |view, window, cx| {
                 view.window_title = title;
                 cx.notify();
                 window.refresh();
             }),
+            UiCommand::UpdateApp(update) => {
+                cx.update(update);
+                anyhow::Ok(())
+            }
             UiCommand::PromptForPaths { options, deferred } => {
                 let background_executor = cx.background_executor().clone();
                 let receiver = cx.update(|cx| cx.prompt_for_paths(options));
@@ -634,6 +724,11 @@ async fn run_ui_commands(
                     .send(view.set_encoded_image(id, bytes, window, cx))
                     .ok();
             }),
+            UiCommand::RegisterFont { bytes, response } => {
+                window.update(cx, move |view, window, cx| {
+                    response.send(view.register_font(bytes, window, cx)).ok();
+                })
+            }
             UiCommand::GetScrollOffset { id, response } => {
                 let offset = VIRTUAL_LIST_STATES
                     .with(|cell| {
@@ -684,22 +779,9 @@ async fn run_ui_commands(
                         .ok();
                 })
             }
-            UiCommand::GetAutomationBounds { response } => {
-                window.update(cx, move |_view, window, cx| {
-                    cx.notify();
-                    window.refresh();
-                    window.on_next_frame(move |_window, _cx| {
-                        response.send(crate::automation::all_bounds()).ok();
-                    });
-                })
-            }
-            UiCommand::GetElementBounds { id, response } => {
-                window.update(cx, move |_view, window, cx| {
-                    cx.notify();
-                    window.refresh();
-                    window.on_next_frame(move |_window, _cx| {
-                        response.send(crate::automation::get_bounds(id)).ok();
-                    });
+            UiCommand::RenderNow { response } => {
+                render_window_now(window.into(), cx).map(|()| {
+                    response.send(()).ok();
                 })
             }
             UiCommand::FocusElement(id) => window.update(cx, move |view, window, cx| {
@@ -895,6 +977,19 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "unknown panic".to_string())
 }
 
+/// Set by `GpuixRenderer::init` when the window is the terminal. Process-wide:
+/// a terminal is one surface, so at most one renderer can own it.
+static TERMINAL_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when the app renders inside a terminal instead of a native window.
+/// There is no titlebar then, so apps should not reserve traffic-light space.
+/// False until `init()` ran, so read it while rendering, not at module scope.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[napi]
+pub fn is_terminal() -> bool {
+    TERMINAL_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The main GPUI renderer exposed to Node.js.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[napi]
@@ -907,6 +1002,10 @@ pub struct GpuixRenderer {
     selection: SharedSelection,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
     ui_commands: Mutex<Option<mpsc::UnboundedSender<UiCommand>>>,
+    /// Last painted bounds and viewport, published by the UI thread after each
+    /// frame. Reads use it so they never wait for the UI thread.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+    painted_frame: crate::automation::SharedPaintedFrame,
     /// False after `Platform::run` returns. `tick()` reports that so JS can
     /// `process.exit`, matching macOS where `pump_events` returning false is
     /// the last-window-closed signal. The UI thread owns the Win32/Linux loop,
@@ -996,6 +1095,52 @@ impl GpuixRenderer {
             .map_err(|_| Error::from_reason("The GPUI UI thread is not running"))
     }
 
+    /// Run `update` against the GPUI app, on the thread that owns it.
+    fn update_app(&self, update: impl FnOnce(&mut gpui::App) + Send + 'static) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return with_app(update);
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return self.send_ui_command(UiCommand::UpdateApp(Box::new(update)));
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason(
+            "The production GPUIX renderer does not support this operating system",
+        ))
+    }
+
+    /// Draw a frame now, for reads called with `forceRender`.
+    fn render_now(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let window = GPUI_WINDOW
+                .with(|window| *window.borrow())
+                .ok_or_else(|| Error::from_reason("GPUI window is not initialized"))?;
+            return with_app(|cx| render_window_now(window.into(), cx))?
+                .map_err(|error| Error::from_reason(format!("{error:#}")));
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let (response, receiver) = sync_channel(1);
+            self.send_ui_command(UiCommand::RenderNow { response })?;
+            return recv_ui_response(receiver, "the forced render");
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason("Unsupported operating system"))
+    }
+
     fn begin_path_prompt(&self, options: gpui::PathPromptOptions, deferred: PathPromptDeferred) {
         #[cfg(target_os = "macos")]
         {
@@ -1078,11 +1223,7 @@ impl GpuixRenderer {
         return Ok(crate::automation::all_bounds());
 
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-        {
-            let (response, receiver) = sync_channel(1);
-            self.send_ui_command(UiCommand::GetAutomationBounds { response })?;
-            return recv_ui_response(receiver, "the automation bounds query");
-        }
+        return Ok(self.painted_frame.all_bounds());
 
         #[cfg(not(any(
             target_os = "macos",
@@ -1093,16 +1234,38 @@ impl GpuixRenderer {
         Err(Error::from_reason("Unsupported operating system"))
     }
 
+    fn elements_at(&self, x: f64, y: f64) -> Result<Vec<u64>> {
+        #[cfg(target_os = "macos")]
+        {
+            let tree = self.tree.lock().unwrap();
+            return Ok(tree.elements_at(x, y, &crate::automation::get_bounds));
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let bounds = self.automation_bounds()?;
+            let tree = self.tree.lock().unwrap();
+            return Ok(tree.elements_at(x, y, &|id| bounds.get(&id).copied()));
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        {
+            let _ = (x, y);
+            Err(Error::from_reason("Unsupported operating system"))
+        }
+    }
+
     fn element_bounds(&self, id: u64) -> Result<Option<crate::automation::ElementBounds>> {
         #[cfg(target_os = "macos")]
         return Ok(crate::automation::get_bounds(id));
 
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
-        {
-            let (response, receiver) = sync_channel(1);
-            self.send_ui_command(UiCommand::GetElementBounds { id, response })?;
-            return recv_ui_response(receiver, "the element bounds query");
-        }
+        return Ok(self.painted_frame.bounds(id));
 
         #[cfg(not(any(
             target_os = "macos",
@@ -1152,6 +1315,8 @@ impl GpuixRenderer {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
             ui_commands: Mutex::new(None),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+            painted_frame: crate::automation::SharedPaintedFrame::default(),
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
             ui_running: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1189,7 +1354,7 @@ impl GpuixRenderer {
                 return Err(Error::from_reason("Renderer is already initialized"));
             }
         }
-        if MAC_PLATFORM.with(|platform| platform.borrow().is_some()) {
+        if EMBEDDED_PLATFORM.with(|platform| platform.borrow().is_some()) {
             return Err(Error::from_reason(
                 "A GPUI application already exists on this thread",
             ));
@@ -1204,7 +1369,15 @@ impl GpuixRenderer {
         let activate = options.focus.unwrap_or(true);
         let window_options = options.clone();
 
-        let platform = Rc::new(gpui_macos::MacPlatform::new_embedded());
+        let terminal = terminal_requested(&options);
+        let platform = if terminal {
+            EmbeddedPlatform::Terminal(Rc::new(
+                gpui_terminal::TerminalPlatform::new_embedded()
+                    .map_err(|error| Error::from_reason(format!("{error:#}")))?,
+            ))
+        } else {
+            EmbeddedPlatform::Mac(Rc::new(gpui_macos::MacPlatform::new_embedded()))
+        };
 
         let tree = self.tree.clone();
         let callback = self.event_callback_for_view();
@@ -1216,7 +1389,7 @@ impl GpuixRenderer {
         let startup_error_for_app = startup_error.clone();
         // bun/node is not a .app. A Dock icon with no window cannot relaunch.
         // Last window close quits AppKit; tick() returns false and JS exits.
-        let app = gpui::Application::with_platform(platform.clone())
+        let app = gpui::Application::with_platform(platform.platform())
             .with_quit_mode(gpui::QuitMode::LastWindowClosed);
         let fonts = options.fonts.clone().unwrap_or_default();
         let image_memory_mb = options.image_memory_mb;
@@ -1226,7 +1399,12 @@ impl GpuixRenderer {
             crate::custom_elements::img::init(cx, image_memory_mb);
             // After the other bindings: `set_menus` reads key equivalents out of
             // the keymap, so every binding must exist before it runs.
-            crate::app_menu::init(&app_name, cx);
+            // A terminal has no menu bar.
+            if terminal {
+                crate::custom_elements::input::init_terminal(cx);
+            } else {
+                crate::app_menu::init(&app_name, cx);
+            }
             let bounds = gpui::Bounds::centered(
                 None,
                 gpui::size(gpui::px(width as f32), gpui::px(height as f32)),
@@ -1267,15 +1445,15 @@ impl GpuixRenderer {
             Err(error) => {
                 app_handle.update(|cx| cx.quit());
                 if platform.pump_events() {
-                    MAC_PLATFORM.with(|stored| {
-                        *stored.borrow_mut() = Some(platform.clone());
+                    EMBEDDED_PLATFORM.with(|stored| {
+                        *stored.borrow_mut() = Some(platform);
                     });
                 }
                 return Err(error);
             }
         };
 
-        MAC_PLATFORM.with(|stored| {
+        EMBEDDED_PLATFORM.with(|stored| {
             *stored.borrow_mut() = Some(platform);
         });
         GPUI_APP.with(|a| {
@@ -1285,6 +1463,7 @@ impl GpuixRenderer {
             *w.borrow_mut() = Some(window_handle);
         });
 
+        TERMINAL_MODE.store(terminal, std::sync::atomic::Ordering::Release);
         *self.initialized.lock().unwrap() = true;
         self.event_callback.lock().unwrap().take();
         Ok(())
@@ -1336,12 +1515,20 @@ impl GpuixRenderer {
         let window_options = options.clone();
         let tree = self.tree.clone();
         let selection = self.selection.clone();
+        let painted_frame = self.painted_frame.clone();
         let callback = self.event_callback_for_view();
         let (command_sender, command_receiver) = mpsc::unbounded();
         let (startup_sender, startup_receiver) = sync_channel(1);
         let exit_startup_sender = startup_sender.clone();
         let ui_running = self.ui_running.clone();
         let ui_running_for_run = ui_running.clone();
+        let terminal = terminal_requested(&options);
+        #[cfg(target_os = "windows")]
+        if terminal {
+            return Err(Error::from_reason(
+                "Terminal rendering is not supported on Windows",
+            ));
+        }
 
         std::thread::Builder::new()
             .name("gpuix-ui".to_string())
@@ -1349,10 +1536,24 @@ impl GpuixRenderer {
                 #[cfg(target_os = "windows")]
                 Self::enable_per_monitor_dpi();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    let application = if terminal {
+                        match gpui_terminal::application() {
+                            Ok(application) => application,
+                            Err(error) => {
+                                startup_sender.send(Err(format!("{error:#}"))).ok();
+                                return;
+                            }
+                        }
+                    } else {
+                        gpui_platform::application()
+                    };
+                    #[cfg(target_os = "windows")]
+                    let application = gpui_platform::application();
                     // Default is already LastWindowClosed on Windows/Linux.
                     // Set it anyway so a GPUI default change cannot leave bun
                     // running after the last window closes, as on macOS.
-                    gpui_platform::application()
+                    application
                         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
                         .run(move |cx| {
                             crate::window_state::init(
@@ -1362,6 +1563,9 @@ impl GpuixRenderer {
                             let image_memory_mb = window_options.image_memory_mb;
                             crate::custom_elements::input::init(cx);
                             crate::custom_elements::img::init(cx, image_memory_mb);
+                            if terminal {
+                                crate::custom_elements::input::init_terminal(cx);
+                            }
                             let size = gpui::size(gpui::px(width as f32), gpui::px(height as f32));
                             // A layer-shell surface is positioned by the compositor from its
                             // anchor, so it opens at the origin; a normal window is centered.
@@ -1376,7 +1580,12 @@ impl GpuixRenderer {
                             let window = match cx.open_window(
                                 to_gpui_window_options(&window_options, bounds),
                                 |_window, cx| {
-                                    cx.new(|_| GpuixView::new(tree, callback, title, selection))
+                                    cx.new(|_| {
+                                        let mut view =
+                                            GpuixView::new(tree, callback, title, selection);
+                                        view.painted_frame = Some(painted_frame);
+                                        view
+                                    })
                                 },
                             ) {
                                 Ok(window) => window,
@@ -1432,6 +1641,7 @@ impl GpuixRenderer {
             .map_err(Error::from_reason)?;
 
         *self.ui_commands.lock().unwrap() = Some(command_sender);
+        TERMINAL_MODE.store(terminal, std::sync::atomic::Ordering::Release);
         *self.initialized.lock().unwrap() = true;
         self.event_callback.lock().unwrap().take();
         Ok(())
@@ -1461,8 +1671,14 @@ impl GpuixRenderer {
         let mut tree = self.tree.lock().unwrap();
         let destroyed =
             apply_batch_to_tree(&mut tree, json.as_bytes()).map_err(Error::from_reason)?;
+        let dirty = tree.take_dirty();
         drop(tree);
-        self.request_invalidate()?;
+        // A re-render that changed nothing sends a batch of identical resends.
+        // Waking the window for it makes it rebuild and diff the whole element
+        // tree to draw the frame it already has.
+        if dirty {
+            self.request_invalidate()?;
+        }
         Ok(destroyed)
     }
 
@@ -1480,7 +1696,7 @@ impl GpuixRenderer {
 
         #[cfg(target_os = "macos")]
         {
-            let running = MAC_PLATFORM.with(|p| {
+            let running = EMBEDDED_PLATFORM.with(|p| {
                 p.borrow()
                     .as_ref()
                     .map(|platform| platform.pump_events())
@@ -1514,6 +1730,60 @@ impl GpuixRenderer {
         *self.initialized.lock().unwrap()
     }
 
+
+    /// Wake JavaScript after the display link queues a frame. Returns true on macOS,
+    /// false on other platforms. Call tick() in the callback; it never blocks.
+    /// Wakes coalesce while JavaScript is busy and do not keep the process alive.
+    /// Pass null to clear the callback. Already queued callbacks may still arrive.
+    #[napi]
+    pub fn set_frame_wake_callback(&self, callback: Option<Function<(), ()>>) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let set_wake_hook = |hook: Option<Arc<dyn Fn() + Send + Sync>>| {
+                EMBEDDED_PLATFORM.with(|platform| {
+                    if let Some(platform) = platform.borrow().as_ref() {
+                        platform.set_wake_hook(hook);
+                    }
+                })
+            };
+            let Some(callback) = callback else {
+                set_wake_hook(None);
+                return Ok(true);
+            };
+            if !self.is_initialized() {
+                return Err(Error::from_reason(
+                    "Call init() before setting a frame wake callback",
+                ));
+            }
+            let pending = Arc::new(AtomicBool::new(false));
+            let handled = pending.clone();
+            let wake = callback
+                .build_threadsafe_function::<()>()
+                .callee_handled::<false>()
+                .weak::<true>()
+                .build_callback(move |_| {
+                    handled.store(false, Ordering::Release);
+                    Ok(())
+                })?;
+            set_wake_hook(Some(Arc::new(move || {
+                if !pending.swap(true, Ordering::AcqRel)
+                    && wake.call((), ThreadsafeFunctionCallMode::NonBlocking) != napi::Status::Ok
+                {
+                    pending.store(false, Ordering::Release);
+                }
+            })));
+            return Ok(true);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = callback;
+            Ok(false)
+        }
+    }
+
     /// Whether JavaScript must call tick() until it returns false.
     ///
     /// macOS: tick() pumps AppKit. Windows/Linux: tick() only reports whether
@@ -1534,7 +1804,10 @@ impl GpuixRenderer {
     /// that turned a mouse position into layout coordinates pointed at the
     /// wrong place on every window that was not exactly that size.
     #[napi]
-    pub fn get_window_size(&self) -> Result<WindowSize> {
+    pub fn get_window_size(&self, force_render: Option<bool>) -> Result<WindowSize> {
+        if force_render == Some(true) {
+            self.render_now()?;
+        }
         #[cfg(target_os = "macos")]
         return update_window(|_view, window, _cx| {
             let size = window.viewport_size();
@@ -1546,6 +1819,10 @@ impl GpuixRenderer {
 
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
         {
+            if let Some((width, height)) = self.painted_frame.viewport() {
+                return Ok(WindowSize { width, height });
+            }
+            // Nothing has painted yet, so there is no published size.
             let (response, receiver) = sync_channel(1);
             self.send_ui_command(UiCommand::GetWindowSize { response })?;
             return recv_ui_response(receiver, "the window size query");
@@ -1688,15 +1965,7 @@ impl GpuixRenderer {
         {
             let (response, receiver) = sync_channel(1);
             self.send_ui_command(UiCommand::GetDebugFrameOverlayStats { response })?;
-            match receiver.recv_timeout(Duration::from_secs(2)) {
-                Ok(stats) => Ok(stats),
-                Err(RecvTimeoutError::Timeout) => Err(Error::from_reason(
-                    "Timed out after 2 seconds waiting for debug frame overlay stats",
-                )),
-                Err(RecvTimeoutError::Disconnected) => Err(Error::from_reason(
-                    "The GPUI UI thread stopped during the debug frame overlay stats query",
-                )),
-            }
+            return recv_ui_response(receiver, "the debug frame overlay stats query");
         }
 
         #[cfg(not(any(
@@ -1792,6 +2061,53 @@ impl GpuixRenderer {
         ))
     }
 
+    /// Set the content size in logical pixels, excluding the platform title
+    /// bar. The platform applies it asynchronously, so `getWindowSize()` reports
+    /// the new size after the next frame.
+    #[napi]
+    pub fn resize_window(&self, width: f64, height: f64) -> Result<()> {
+        let size = window_content_size(width, height)?;
+        #[cfg(target_os = "macos")]
+        return update_window(move |_view, window, _cx| window.resize(size));
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        return self.send_ui_command(UiCommand::ResizeWindow(size));
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason(
+            "The production GPUIX renderer does not support this operating system",
+        ))
+    }
+
+    /// Whether the window is in native fullscreen.
+    #[napi]
+    pub fn is_fullscreen(&self) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        return update_window(|_view, window, _cx| window.is_fullscreen());
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let (response, receiver) = sync_channel(1);
+            self.send_ui_command(UiCommand::IsFullscreen { response })?;
+            return recv_ui_response(receiver, "the fullscreen query");
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason(
+            "The production GPUIX renderer does not support this operating system",
+        ))
+    }
+
     #[napi]
     pub fn set_window_title(&self, title: String) -> Result<()> {
         #[cfg(target_os = "macos")]
@@ -1803,6 +2119,87 @@ impl GpuixRenderer {
 
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
         return self.send_ui_command(UiCommand::SetWindowTitle(title));
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason(
+            "The production GPUIX renderer does not support this operating system",
+        ))
+    }
+
+    /// Post an OS notification. A tag that matches an earlier one replaces it
+    /// where the platform supports it; delivery being unavailable is a no-op.
+    #[napi]
+    pub fn notify(&self, options: crate::notifications::NotificationOptions) -> Result<()> {
+        self.update_app(move |cx| cx.show_system_notification(options.into_gpui()))
+    }
+
+    /// Remove the delivered or pending notification with this tag.
+    #[napi]
+    pub fn dismiss_notification(&self, tag: String) -> Result<()> {
+        self.update_app(move |cx| cx.dismiss_system_notification(&tag))
+    }
+
+    /// Set the identity the OS attributes notifications to.
+    ///
+    /// Windows drops toasts without an AppUserModelID; this is the only entry
+    /// point for it (`WindowOptions.appId` is the Wayland/X11 window class).
+    #[napi]
+    pub fn set_app_identity(&self, identifier: String, name: String) -> Result<()> {
+        self.update_app(move |cx| cx.set_app_identity(&identifier, &name))
+    }
+
+    /// Call `callback` when the reader clicks a notification or one of its
+    /// actions. A later call replaces the handler.
+    #[napi(ts_args_type = "callback: (response: NotificationResponse) => void")]
+    pub fn on_notification_response(
+        &self,
+        callback: Function<crate::notifications::NotificationResponse, ()>,
+    ) -> Result<()> {
+        let callback = callback
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        self.update_app(move |cx| {
+            cx.on_system_notification_response(move |response, _cx| {
+                callback.call(response.into(), ThreadsafeFunctionCallMode::NonBlocking);
+            })
+        })
+    }
+
+    /// Write text to the OS clipboard.
+    ///
+    /// An empty string is a real clipboard entry, so it clears the clipboard
+    /// instead of leaving the previous contents behind.
+    #[napi]
+    pub fn write_to_clipboard(&self, text: String) -> Result<()> {
+        self.update_app(move |cx| crate::clipboard::write_text(cx, text))
+    }
+
+    /// Read the clipboard's text, or null when it holds no text at all: the
+    /// clipboard is empty, or it holds an image or files.
+    ///
+    /// Synchronous, because every desktop GPUI platform reads the platform
+    /// clipboard directly. On Windows and Linux the read runs on the UI thread
+    /// and only the JavaScript thread waits; the UI thread never blocks.
+    #[napi]
+    pub fn read_from_clipboard(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "macos")]
+        return with_app(|cx| crate::clipboard::read(cx));
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let (response, receiver) = sync_channel(1);
+            self.update_app(move |cx| {
+                response.send(crate::clipboard::read(cx)).ok();
+            })?;
+            return recv_ui_response(receiver, "the clipboard read");
+        }
 
         #[cfg(not(any(
             target_os = "macos",
@@ -2332,9 +2729,41 @@ impl GpuixRenderer {
         Err(Error::from_reason("Unsupported operating system"))
     }
 
+    /// Make the fonts in a TrueType or OpenType file (or a collection) usable by
+    /// `fontFamily`, under the family names the file declares. Call it before
+    /// the text that names the family is first laid out: a family that did not
+    /// exist then has already fallen back to another font.
     #[napi]
-    pub fn get_automation_tree(&self) -> Result<String> {
-        self.request_invalidate()?;
+    pub fn register_font(&self, data: Buffer) -> Result<()> {
+        let bytes = data.to_vec();
+        #[cfg(target_os = "macos")]
+        {
+            return update_window(move |view, window, cx| view.register_font(bytes, window, cx))?
+                .map_err(Error::from_reason);
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        {
+            let (response, receiver) = sync_channel(1);
+            self.send_ui_command(UiCommand::RegisterFont { bytes, response })?;
+            return recv_ui_response(receiver, "the font registration")?
+                .map_err(Error::from_reason);
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        Err(Error::from_reason("Unsupported operating system"))
+    }
+
+    #[napi]
+    pub fn get_automation_tree(&self, force_render: Option<bool>) -> Result<String> {
+        if force_render == Some(true) {
+            self.render_now()?;
+        }
         let bounds = self.automation_bounds()?;
         let tree = self.tree.lock().unwrap();
         let json = tree.to_automation_json(&bounds);
@@ -2343,9 +2772,37 @@ impl GpuixRenderer {
     }
 
     #[napi]
-    pub fn get_element_bounds(&self, id: f64) -> Result<Option<ElementBounds>> {
+    pub fn get_element_bounds(
+        &self,
+        id: f64,
+        force_render: Option<bool>,
+    ) -> Result<Option<ElementBounds>> {
         let id = to_element_id(id)?;
+        if force_render == Some(true) {
+            self.render_now()?;
+        }
         Ok(self.element_bounds(id)?.map(ElementBounds::from_painted))
+    }
+
+    /// The elements whose last painted box holds the window point `(x, y)`,
+    /// topmost first, like the DOM's `elementsFromPoint`. An element that did
+    /// not paint is never listed, `overflow: hidden | scroll` clips what lies
+    /// outside it, and `pointer-events: none` is skipped.
+    #[napi]
+    pub fn get_elements_at(
+        &self,
+        x: f64,
+        y: f64,
+        force_render: Option<bool>,
+    ) -> Result<Vec<f64>> {
+        if force_render == Some(true) {
+            self.render_now()?;
+        }
+        Ok(self
+            .elements_at(x, y)?
+            .into_iter()
+            .map(|id| id as f64)
+            .collect())
     }
 
     #[napi]
@@ -2965,9 +3422,14 @@ impl WebGpuixRenderer {
         &self,
         json: String,
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
-        let destroyed = apply_batch_to_tree(&mut self.tree.lock().unwrap(), json.as_bytes())
+        let mut tree = self.tree.lock().unwrap();
+        let destroyed = apply_batch_to_tree(&mut tree, json.as_bytes())
             .map_err(|error| wasm_bindgen::JsValue::from_str(&error))?;
-        notify_web();
+        let dirty = tree.take_dirty();
+        drop(tree);
+        if dirty {
+            notify_web();
+        }
         Ok(web_number_array(destroyed))
     }
 
@@ -3470,16 +3932,29 @@ impl WebGpuixRenderer {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for GpuixRenderer {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if *self.initialized.lock().unwrap() {
+            EMBEDDED_PLATFORM
+                .try_with(|platform| {
+                    if let Some(platform) = platform.borrow().as_ref() {
+                        platform.set_wake_hook(None);
+                    }
+                })
+                .ok();
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
         self.ui_commands.lock().unwrap().take();
     }
 }
 
 // ── GPUI View ────────────────────────────────────────────────────────
 
-pub(crate) struct GpuixView {
+/// The root view of a GPUIX window. Custom elements render with its
+/// `Context`, so they can create entities, focus handles and subscriptions.
+pub struct GpuixView {
     pub(crate) tree: Arc<Mutex<RetainedTree>>,
     pub(crate) event_callback: Option<EventCallback>,
     pub(crate) window_title: String,
@@ -3519,6 +3994,9 @@ pub(crate) struct GpuixView {
     tree_synced: Option<u64>,
     /// Live text selection, shared with the paint closures and the napi methods.
     pub(crate) selection: SharedSelection,
+    /// Where each finished frame is published for the JS thread. Only set when
+    /// the UI thread is not the JS thread (Windows and Linux).
+    pub(crate) painted_frame: Option<crate::automation::SharedPaintedFrame>,
     /// Persistent measurement and scroll state for React-backed virtual lists.
     virtual_lists: HashMap<u64, VirtualListEntry>,
     /// Latest pointer sample and list during selection edge scrolling.
@@ -3530,6 +4008,9 @@ pub(crate) struct GpuixView {
     /// Resolved `highlight` state, keyed by the element that declared it.
     /// Empty in every app that does not use search.
     highlights: HashMap<u64, HighlightCacheEntry>,
+    /// What `onLayout` and `onScrollChange` last reported, for the elements that
+    /// have the listener. Shared with the paint closures that compare against it.
+    paint_reports: SharedPaintReports,
     /// `<gpuix-cache>` regions, keyed by element.
     regions: HashMap<u64, RegionEntry>,
     /// Elements whose motion is animating this frame.
@@ -3575,6 +4056,17 @@ impl gpui::Render for RegionView {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PaintReports {
+    /// Border-box size last delivered through `onLayout`.
+    sizes: HashMap<u64, (f32, f32)>,
+    /// Scroll offset last seen for `onScrollChange`. Recorded on the first paint
+    /// without an event, so only movement is reported.
+    scrolls: HashMap<u64, (f32, f32)>,
+}
+
+pub(crate) type SharedPaintReports = Rc<RefCell<PaintReports>>;
+
 /// Two-level cache for one element's `highlight`.
 ///
 /// The group list is keyed by `search_revision`, which a query change does NOT
@@ -3608,7 +4100,7 @@ fn emit_motion_settled(
         let Some(element) = tree.elements.get(&id) else {
             continue;
         };
-        if !element.events.contains("motionComplete") {
+        if !element.events().contains("motionComplete") {
             continue;
         }
         emit_event_full(callback, id, "motionComplete", |payload| {
@@ -3631,7 +4123,7 @@ fn sync_motion_states(
         let Some(element) = tree.elements.get(&id) else {
             continue;
         };
-        let Some(source) = element.custom_props.get("motion") else {
+        let Some(source) = element.custom_props().get("motion") else {
             continue;
         };
         let state = match states.entry(id) {
@@ -3868,6 +4360,7 @@ impl GpuixView {
             motion_synced: None,
             tree_synced: None,
             selection,
+            painted_frame: None,
             virtual_lists: HashMap::new(),
             selection_drag_position: None,
             selection_scroll_list: None,
@@ -3876,6 +4369,7 @@ impl GpuixView {
             highlights: HashMap::new(),
             regions: HashMap::new(),
             active_motions: HashSet::new(),
+            paint_reports: SharedPaintReports::default(),
         }
     }
 
@@ -3913,6 +4407,7 @@ impl GpuixView {
             selection: self.selection.clone(),
             inherited,
             highlights: &mut self.highlights,
+            paint_reports: &self.paint_reports,
             highlight_events: &mut highlight_events,
             view,
             keyboard_focus,
@@ -3983,6 +4478,24 @@ impl GpuixView {
             cx.svg_renderer(),
         )?;
         self.set_live_image(id, image, window, cx)
+    }
+
+    /// Adds the fonts in `bytes` to the text system and repaints, so text that
+    /// names one of them picks it up.
+    pub(crate) fn register_font(
+        &mut self,
+        bytes: Vec<u8>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> std::result::Result<(), String> {
+        check_font(&bytes)?;
+        window
+            .text_system()
+            .add_fonts(vec![std::borrow::Cow::Owned(bytes)])
+            .map_err(|error| error.to_string())?;
+        cx.notify();
+        window.refresh();
+        Ok(())
     }
 
     pub(crate) fn scroll_element_into_view(&self, id: u64) -> bool {
@@ -4128,7 +4641,7 @@ impl GpuixView {
             inherited.highlight = tree
                 .elements
                 .get(&declaration)
-                .and_then(|element| element.custom_props.get("highlight"))
+                .and_then(|element| element.custom_props().get("highlight"))
                 .and_then(|value| {
                     resolve_highlight(
                         &mut self.highlights,
@@ -4155,6 +4668,7 @@ impl GpuixView {
             selection: self.selection.clone(),
             inherited,
             highlights: &mut self.highlights,
+            paint_reports: &self.paint_reports,
             highlight_events: &mut highlight_events,
             keyboard_focus,
             // Rows lay out in the prepaint of whichever view holds the list.
@@ -4287,6 +4801,7 @@ pub(crate) struct BuildCtx<'a> {
     pub inherited: Inherited,
     /// Persistent `highlight` caches, keyed by the declaring element.
     highlights: &'a mut HashMap<u64, HighlightCacheEntry>,
+    paint_reports: &'a SharedPaintReports,
     /// `onHighlight` payloads queued during the build.
     ///
     /// Never emitted inline: a handler that calls `setState` repaints, which
@@ -4409,7 +4924,7 @@ fn json_usize(value: &serde_json::Value) -> Option<usize> {
 
 fn window_start_from_element(element: &crate::retained_tree::RetainedElement) -> usize {
     element
-        .custom_props
+        .custom_props()
         .get("windowStart")
         .and_then(json_usize)
         .unwrap_or(0)
@@ -4426,7 +4941,7 @@ struct VirtualListConfig {
 
 impl VirtualListConfig {
     fn from_element(element: &crate::retained_tree::RetainedElement) -> Self {
-        let prop = |key: &str| element.custom_props.get(key);
+        let prop = |key: &str| element.custom_props().get(key);
         let alignment = match prop("alignment").and_then(serde_json::Value::as_str) {
             Some("bottom") => gpui::ListAlignment::Bottom,
             _ => gpui::ListAlignment::Top,
@@ -4901,7 +5416,7 @@ impl GpuixView {
         window: &gpui::Window,
         cx: &gpui::App,
     ) -> Option<Arc<[u64]>> {
-        if !tree.keyboard_focus_dim || !window.last_input_was_keyboard() {
+        if !tree.keyboard_focus_dim() || !window.last_input_was_keyboard() {
             return None;
         }
         let focused = window.focused(cx)?.id();
@@ -4934,28 +5449,18 @@ impl GpuixView {
         }) {
             self.pending_focus_element = None;
         }
-        let tab_index = |element: &crate::retained_tree::RetainedElement| {
-            element
-                .custom_props
-                .get("tabIndex")
-                .and_then(|value| value.as_i64())
-                .and_then(|index| isize::try_from(index).ok())
-        };
-        let needs_focus = |element: &crate::retained_tree::RetainedElement| {
-            matches!(element.element_type.as_str(), "input" | "textarea")
-                || tab_index(element).is_some()
-                || element.events.contains("keyDown")
-                || element.events.contains("keyUp")
-                || element.events.contains("focus")
-                || element.events.contains("blur")
-        };
+        // Only the focusable elements are visited, and only when the tree changes.
+        //
         // Create handles for elements that need focus but don't have one yet.
-        for (&id, element) in &tree.elements {
-            let tab_index = tab_index(element).or_else(|| {
+        for &id in &tree.focusable_ids {
+            let Some(element) = tree.elements.get(&id) else {
+                continue;
+            };
+            let tab_index = element.tab_index().or_else(|| {
                 matches!(element.element_type.as_str(), "input" | "textarea").then_some(0)
             });
 
-            if needs_focus(element) && !self.focus_handles.contains_key(&id) {
+            if !self.focus_handles.contains_key(&id) {
                 let handle = match tab_index {
                     Some(index) => cx.focus_handle().tab_index(index).tab_stop(index >= 0),
                     None => cx.focus_handle(),
@@ -4979,14 +5484,16 @@ impl GpuixView {
         self.focus_subscriptions.retain(|(id, event), _| {
             tree.elements
                 .get(id)
-                .is_some_and(|element| element.events.contains(event))
+                .is_some_and(|element| element.events().contains(event))
         });
-        for (&id, element) in &tree.elements {
-            let Some(handle) = self.focus_handles.get(&id).cloned() else {
+        for &id in &tree.focusable_ids {
+            let (Some(element), Some(handle)) =
+                (tree.elements.get(&id), self.focus_handles.get(&id).cloned())
+            else {
                 continue;
             };
             let focus_key = (id, "focus".to_string());
-            if element.events.contains("focus")
+            if element.events().contains("focus")
                 && !self.focus_subscriptions.contains_key(&focus_key)
             {
                 let callback = callback.clone();
@@ -4996,7 +5503,8 @@ impl GpuixView {
                 self.focus_subscriptions.insert(focus_key, subscription);
             }
             let blur_key = (id, "blur".to_string());
-            if element.events.contains("blur") && !self.focus_subscriptions.contains_key(&blur_key)
+            if element.events().contains("blur")
+                && !self.focus_subscriptions.contains_key(&blur_key)
             {
                 let callback = callback.clone();
                 let subscription = cx.on_blur(&handle, window, move |_this, _window, _cx| {
@@ -5008,7 +5516,7 @@ impl GpuixView {
 
         // Clean up handles for elements that no longer exist.
         self.focus_handles
-            .retain(|id, _| tree.elements.get(id).is_some_and(&needs_focus));
+            .retain(|id, _| tree.focusable_ids.contains(id));
     }
 }
 
@@ -5087,6 +5595,19 @@ impl gpui::Render for GpuixView {
                 }
                 keep
             });
+
+            // Dropping a listener and adding it back starts a fresh observation.
+            let mut reports = self.paint_reports.borrow_mut();
+            reports.sizes.retain(|id, _| {
+                tree.elements
+                    .get(id)
+                    .is_some_and(|element| element.events().contains("layout"))
+            });
+            reports.scrolls.retain(|id, _| {
+                tree.elements
+                    .get(id)
+                    .is_some_and(|element| element.events().contains("scrollChange"))
+            });
         }
         // Keep the request until the handle exists. A frame can render before
         // the batch that creates the element arrives (Solid flushes in a
@@ -5118,7 +5639,7 @@ impl gpui::Render for GpuixView {
         self.highlights.retain(|id, _| {
             tree.elements
                 .get(id)
-                .is_some_and(|element| element.custom_props.contains_key("highlight"))
+                .is_some_and(|element| element.custom_props().contains_key("highlight"))
         });
         let mut highlight_events = Vec::new();
         let keyboard_focus = self.keyboard_focus_path(&tree, window, cx);
@@ -5136,6 +5657,7 @@ impl gpui::Render for GpuixView {
                     selection: self.selection.clone(),
                     inherited: Inherited::root(&theme),
                     highlights: &mut self.highlights,
+                    paint_reports: &self.paint_reports,
                     highlight_events: &mut highlight_events,
                     keyboard_focus,
                     view: root_view,
@@ -5194,6 +5716,11 @@ impl gpui::Render for GpuixView {
                 ))
                 .child(crate::automation::bounds_frame_reset())
                 .child(result)
+                .children(
+                    self.painted_frame
+                        .clone()
+                        .map(crate::automation::bounds_frame_publish),
+                )
                 .into_any_element()
         };
 
@@ -5236,11 +5763,14 @@ pub(crate) fn build_element(
 ) -> gpui::AnyElement {
     use gpui::IntoElement;
 
-    let Some(element) = ctx.tree.elements.get(&id) else {
+    // Copy the tree reference out of `ctx`, so `element` borrows the tree and
+    // not the build context, which the children below need mutably.
+    let tree = ctx.tree;
+    let Some(element) = tree.elements.get(&id) else {
         return gpui::Empty.into_any_element();
     };
 
-    let animated_style = if element.custom_props.contains_key("motion") {
+    let animated_style = if element.custom_props().contains_key("motion") {
         ctx.motion_states
             .get(&id)
             .and_then(|state| state.visible_style(ctx.now))
@@ -5257,7 +5787,7 @@ pub(crate) fn build_element(
     };
     let style = animated_style.as_ref().or(element.style.as_deref());
     let hover_listened =
-        element.events.contains("mouseEnter") || element.events.contains("mouseLeave");
+        element.events().contains("mouseEnter") || element.events().contains("mouseLeave");
     let hovered_style = style
         .and_then(|style| crate::motion::hover_blended(id, style, hover_listened, ctx.now));
     if hovered_style.as_ref().is_some_and(|(_, active)| *active) {
@@ -5273,8 +5803,8 @@ pub(crate) fn build_element(
     // A `highlight` here replaces any ancestor's: the nearest declaration wins,
     // and `GroupList::collect` skips nested declarations so an ancestor never
     // resolves or counts matches that will not paint.
-    if let Some(value) = element.custom_props.get("highlight") {
-        let has_listener = element.events.contains("highlight");
+    if let Some(value) = element.custom_props().get("highlight") {
+        let has_listener = element.events().contains("highlight");
         let resolved = resolve_highlight(
             ctx.highlights,
             ctx.tree,
@@ -5326,7 +5856,7 @@ pub(crate) fn build_element(
             let inherited = ctx.inherited.clone();
             let render_ctx = CustomRenderContext {
                 id,
-                events: &element.events,
+                events: element.events(),
                 event_callback: ctx.event_callback,
                 focus_handle: ctx.focus_handles.get(&id),
                 keyboard_focus: ctx.keyboard_focus.clone(),
@@ -5336,7 +5866,7 @@ pub(crate) fn build_element(
                 selectable: inherited.selectable,
                 selection_wash: inherited.selection_wash,
                 highlight_set: inherited.highlight.clone(),
-                props: &element.custom_props,
+                props: element.custom_props(),
                 hover_transition: element
                     .style
                     .as_deref()
@@ -5345,7 +5875,7 @@ pub(crate) fn build_element(
             };
             ctx.custom_registry.render(
                 custom_type,
-                &element.custom_props,
+                element.custom_props(),
                 element.subtree_revision,
                 render_ctx,
                 window,
@@ -5590,7 +6120,7 @@ fn build_virtual_list(
         list_state.scroll_to(offset);
     }
 
-    if element.events.contains("visibleRange") {
+    if element.events().contains("visibleRange") {
         let callback = ctx.event_callback.clone();
         let list_id = element.id;
         list_state.set_scroll_handler(move |event, _window, _cx| {
@@ -5615,6 +6145,7 @@ fn build_virtual_list(
         };
         view.build_virtual_child(list_id, index, child_id, inherited.clone(), window, cx)
     });
+    let scroll_state = list_state.clone();
     let mut list = gpui::list(list_state, render_item)
         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
         .id(gpui::ElementId::Name(gpui::SharedString::from(format!(
@@ -5624,7 +6155,20 @@ fn build_virtual_list(
     if let Some(style) = element.style.as_deref() {
         list = apply_styles(list, style);
     }
-    apply_accessibility(list, &element.custom_props, None).into_any_element()
+    let list = apply_accessibility(list, element.custom_props(), None).into_any_element();
+    match element
+        .style
+        .as_deref()
+        .and_then(|style| ThumbStyle::of(style, false, true))
+    {
+        Some(thumbs) => ListWithScrollbar {
+            list,
+            state: scroll_state,
+            thumbs,
+        }
+        .into_any_element(),
+        None => list,
+    }
 }
 
 fn unmounted_virtual_row(height: f32) -> gpui::AnyElement {
@@ -5650,18 +6194,17 @@ fn joined_text_content(
     if let Some(content) = element.content.as_deref().filter(|value| !value.is_empty()) {
         return Some(content.to_string());
     }
-    let mut parts = Vec::new();
+    let mut joined = String::new();
     for child_id in &element.children {
         let Some(child) = tree.elements.get(child_id) else {
             continue;
         };
         if child.element_type == "text" {
             if let Some(content) = child.content.as_deref() {
-                parts.push(content);
+                joined.push_str(content);
             }
         }
     }
-    let joined = parts.concat();
     (!joined.is_empty()).then_some(joined)
 }
 
@@ -5769,11 +6312,11 @@ pub(crate) fn build_host_container(
     if style.and_then(|style| style.position.as_deref()).is_none() {
         el = el.relative();
     }
-    el = crate::automation::track_padding_bounds(
+    el = crate::automation::track_host_bounds(
         el,
         element.id,
-        border_widths(style),
         selection_start_flag(style),
+        paint_reporter(element.id, element.events(), ctx),
     );
 
     if let Some(handle) = ctx.focus_handles.get(&element.id) {
@@ -5781,7 +6324,7 @@ pub(crate) fn build_host_container(
         el = apply_focus_visible(el, element.id, style, ctx.keyboard_focus.as_deref());
     }
     if let Some(tab_index) = element
-        .custom_props
+        .custom_props()
         .get("tabIndex")
         .and_then(|value| value.as_i64())
         .and_then(|index| isize::try_from(index).ok())
@@ -5795,8 +6338,8 @@ pub(crate) fn build_host_container(
     // hear the same string twice.
     let is_text_host = element.element_type == "text" && element.content.is_none();
     let default_role = is_text_host.then_some(gpui::Role::Label);
-    el = apply_accessibility(el, &element.custom_props, default_role);
-    if is_text_host && element.custom_props.get("aria-valuetext").is_none() {
+    el = apply_accessibility(el, element.custom_props(), default_role);
+    if is_text_host && element.custom_props().get("aria-valuetext").is_none() {
         if let Some(content) = joined_text_content(ctx.tree, element) {
             el = el.aria_value(content);
         }
@@ -5806,7 +6349,7 @@ pub(crate) fn build_host_container(
     // Some events (on_hover, on_aux_click) require a stateful element (.id()),
     // which we already set above. Others (on_mouse_down, on_key_down) work
     // on any InteractiveElement.
-    if element.events.contains("click") {
+    if element.events().contains("click") {
         let id = element.id;
         let callback = ctx.event_callback.clone();
         // GPUI's higher-level on_click gesture is not finalized by the
@@ -5823,10 +6366,10 @@ pub(crate) fn build_host_container(
                 p.is_right_click = Some(false);
             });
         });
-        el = apply_a11y_click(el, &element.events, id, ctx.event_callback);
+        el = apply_a11y_click(el, element.events(), id, ctx.event_callback);
     }
 
-    for event_type in &element.events {
+    for event_type in element.events() {
         let id = element.id;
         let callback = ctx.event_callback.clone();
         match event_type.as_str() {
@@ -5910,8 +6453,8 @@ pub(crate) fn build_host_container(
             "mouseEnter" | "mouseLeave" => {
                 // Only wire once even if both mouseEnter and mouseLeave are registered.
                 // Check if we already wired on_hover via the other event.
-                let has_enter = element.events.contains("mouseEnter");
-                let has_leave = element.events.contains("mouseLeave");
+                let has_enter = element.events().contains("mouseEnter");
+                let has_leave = element.events().contains("mouseLeave");
                 // Wire on first encounter (mouseEnter sorts before mouseLeave).
                 if event_type.as_str() == "mouseEnter" || !has_enter {
                     let callback_enter = if has_enter {
@@ -6030,8 +6573,8 @@ pub(crate) fn build_host_container(
 
     // GPUI has one hover listener per element; the enter/leave wiring above
     // also tracks hover transitions, so this covers elements without it.
-    if !element.events.contains("mouseEnter")
-        && !element.events.contains("mouseLeave")
+    if !element.events().contains("mouseEnter")
+        && !element.events().contains("mouseLeave")
         && element
             .style
             .as_deref()
@@ -6045,7 +6588,7 @@ pub(crate) fn build_host_container(
         });
     }
 
-    if element.events.contains("mouseDown") && element.events.contains("mouseMove") {
+    if element.events().contains("mouseDown") && element.events().contains("mouseMove") {
         el = el.capture_pointer();
     }
 
@@ -6060,8 +6603,7 @@ pub(crate) fn build_host_container(
     }
 
     // Children
-    let child_ids: Vec<u64> = element.children.clone();
-    for child_id in child_ids {
+    for &child_id in &element.children {
         let child = build_element(child_id, ctx, window, cx);
         el = if overflow_x_only {
             el.child(gpui::div().flex_none().child(child))
@@ -6070,7 +6612,286 @@ pub(crate) fn build_host_container(
         };
     }
 
+    // Last, so the thumb paints over the content.
+    if let (Some(style), Some(handle)) = (style, ctx.scroll_handles.get(&element.id)) {
+        if let Some(thumbs) = ThumbStyle::of(
+            style,
+            style.overflow_x.as_deref().or(style.overflow.as_deref()) == Some("scroll"),
+            style.overflow_y.as_deref().or(style.overflow.as_deref()) == Some("scroll"),
+        ) {
+            el = el.child(scrollbar_overlay(handle.clone(), thumbs));
+        }
+    }
+
     el.into_any_element()
+}
+
+/// A classic scrollbar's default thickness.
+const SCROLLBAR_WIDTH: f32 = 6.0;
+/// The shortest a thumb gets, however long the content.
+const MIN_SCROLLBAR_THUMB: f32 = 20.0;
+
+/// Where a thumb starts and how long it is along one axis, in the track's own
+/// coordinates. `track` is the viewport's extent, `max_scroll` how far the
+/// content can move, and `offset` how far it has (zero or negative). `None`
+/// when the content fits, so there is nothing to show.
+fn scrollbar_thumb(track: f32, max_scroll: f32, offset: f32) -> Option<(f32, f32)> {
+    if track <= 0.0 || max_scroll <= 1.0 {
+        return None;
+    }
+    let length =
+        (track * track / (track + max_scroll)).clamp(MIN_SCROLLBAR_THUMB.min(track), track);
+    let progress = (-offset / max_scroll).clamp(0.0, 1.0);
+    Some((progress * (track - length), length))
+}
+
+/// What a scroller asks its thumbs to look like, and along which axes it has any.
+#[derive(Clone, Copy)]
+struct ThumbStyle {
+    color: gpui::Hsla,
+    thickness: f32,
+    horizontal: bool,
+    vertical: bool,
+}
+
+impl ThumbStyle {
+    /// `None` unless the style names a `scrollbarColor` that parses.
+    fn of(style: &StyleDesc, horizontal: bool, vertical: bool) -> Option<Self> {
+        let color = style
+            .scrollbar_color
+            .as_deref()
+            .and_then(crate::color::parse_color_rgba)?;
+        Some(Self {
+            color: color.into(),
+            thickness: style.scrollbar_width.unwrap_or(SCROLLBAR_WIDTH as f64) as f32,
+            horizontal,
+            vertical,
+        })
+    }
+}
+
+/// Paints the thumbs of a viewport at `origin` with `size`. `max` is how far
+/// its content can move and `offset` how far it has (zero or negative).
+fn paint_scrollbars(
+    window: &mut gpui::Window,
+    origin: gpui::Point<gpui::Pixels>,
+    size: gpui::Size<gpui::Pixels>,
+    max: gpui::Point<gpui::Pixels>,
+    offset: gpui::Point<gpui::Pixels>,
+    thumbs: ThumbStyle,
+) {
+    let ThumbStyle {
+        color,
+        thickness,
+        horizontal,
+        vertical,
+    } = thumbs;
+    let (width, height) = (f32::from(size.width), f32::from(size.height));
+    let along = |show: bool, track: f32, max_scroll: gpui::Pixels, offset: gpui::Pixels| {
+        show.then(|| scrollbar_thumb(track, f32::from(max_scroll), f32::from(offset)))
+            .flatten()
+    };
+    let mut across = along(vertical, height, max.y, offset.y);
+    let mut sideways = along(horizontal, width, max.x, offset.x);
+    if across.is_some() && sideways.is_some() {
+        // Leave the corner to whichever thumb reaches it first.
+        across = along(vertical, height - thickness, max.y, offset.y);
+        sideways = along(horizontal, width - thickness, max.x, offset.x);
+    }
+    let paint = |window: &mut gpui::Window, x: f32, y: f32, w: f32, h: f32| {
+        // Whole pixels, so a thumb is as crisp as a browser's.
+        let rect = gpui::Bounds::new(
+            gpui::point(
+                origin.x + gpui::px(x.round()),
+                origin.y + gpui::px(y.round()),
+            ),
+            gpui::size(gpui::px(w.round()), gpui::px(h.round())),
+        );
+        window.paint_quad(gpui::quad(
+            rect,
+            gpui::px(thickness / 2.0),
+            color,
+            gpui::px(0.0),
+            gpui::transparent_black(),
+            gpui::BorderStyle::default(),
+        ));
+    };
+    if let Some((start, length)) = across {
+        paint(window, width - thickness, start, thickness, length);
+    }
+    if let Some((start, length)) = sideways {
+        paint(window, start, height - thickness, length, thickness);
+    }
+}
+
+/// The thumbs of a scroll container, painted from its own scroll offset in the
+/// frame the content moves in, so a wheel tick costs nothing beyond that frame.
+///
+/// It is the container's last child, absolutely placed over its padding box.
+/// Children of a scroller are painted shifted by the scroll offset, so the
+/// viewport is this box moved back by it. It has no hitbox and takes no input.
+fn scrollbar_overlay(handle: gpui::ScrollHandle, thumbs: ThumbStyle) -> gpui::AnyElement {
+    use gpui::prelude::*;
+
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let offset = handle.offset();
+            paint_scrollbars(
+                window,
+                bounds.origin - offset,
+                bounds.size,
+                handle.max_offset(),
+                offset,
+                thumbs,
+            );
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// How far a virtual list can scroll and has, for `paint_scrollbars`. Rows the
+/// list has not measured count as the average measured row, not as the single
+/// `estimatedItemHeight`, which a list of tall rows would otherwise miss by
+/// a few times. Before any row is measured the list's own totals stand.
+fn list_scroll_extent(
+    state: &gpui::ListState,
+) -> (gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>) {
+    match state.averaged_scroll_extent() {
+        Some((max, offset)) => (
+            gpui::point(gpui::px(0.0), max),
+            gpui::point(gpui::px(0.0), -offset),
+        ),
+        None => (
+            state.max_offset_for_scrollbar(),
+            state.scroll_px_offset_for_scrollbar(),
+        ),
+    }
+}
+
+/// A virtual list with its thumb painted over it.
+///
+/// A list element takes no children, and wrapping it in a box would change the
+/// layout its style asks for. This lays out, prepaints and paints as the list
+/// does (it answers with the list's own layout node), then draws the thumb in
+/// the list's bounds from what its `ListState` has measured: the same totals
+/// the list scrolls by, so the thumb and the scroll position cannot disagree.
+struct ListWithScrollbar {
+    list: gpui::AnyElement,
+    state: gpui::ListState,
+    thumbs: ThumbStyle,
+}
+
+impl gpui::IntoElement for ListWithScrollbar {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for ListWithScrollbar {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.list.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        self.list.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        self.list.paint(window, cx);
+        let (max, offset) = list_scroll_extent(&self.state);
+        paint_scrollbars(window, bounds.origin, bounds.size, max, offset, self.thumbs);
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::scrollbar_thumb;
+
+    #[test]
+    fn a_thumb_is_the_viewports_share_of_the_content() {
+        // 100 of 300: a third of the track.
+        let (start, length) = scrollbar_thumb(100.0, 200.0, 0.0).unwrap();
+        assert_eq!(start, 0.0);
+        assert!((length - 100.0 / 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_thumb_runs_the_whole_track_as_the_content_runs_its_distance() {
+        let (_, length) = scrollbar_thumb(100.0, 200.0, 0.0).unwrap();
+        let (start, same_length) = scrollbar_thumb(100.0, 200.0, -200.0).unwrap();
+        assert_eq!(length, same_length);
+        assert!(
+            (start + length - 100.0).abs() < 0.01,
+            "ends at the end of the track"
+        );
+        let (halfway, _) = scrollbar_thumb(100.0, 200.0, -100.0).unwrap();
+        assert!((halfway - (100.0 - length) / 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_thumb_stays_inside_the_track_when_the_offset_overshoots() {
+        let (start, length) = scrollbar_thumb(100.0, 200.0, -450.0).unwrap();
+        assert!((start + length - 100.0).abs() < 0.01);
+        assert_eq!(scrollbar_thumb(100.0, 200.0, 30.0).unwrap().0, 0.0);
+    }
+
+    #[test]
+    fn a_thumb_is_never_shorter_than_a_grabbable_length_nor_longer_than_the_track() {
+        assert_eq!(scrollbar_thumb(100.0, 100_000.0, 0.0).unwrap().1, 20.0);
+        assert_eq!(scrollbar_thumb(10.0, 100_000.0, 0.0).unwrap().1, 10.0);
+    }
+
+    #[test]
+    fn content_that_fits_has_no_thumb() {
+        assert_eq!(scrollbar_thumb(100.0, 0.0, 0.0), None);
+        assert_eq!(
+            scrollbar_thumb(100.0, 0.5, 0.0),
+            None,
+            "a fraction of a pixel is rounding"
+        );
+        assert_eq!(scrollbar_thumb(0.0, 200.0, 0.0), None);
+    }
 }
 
 /// A selectable text run owned by `element`. Runs are left to gpui so the
@@ -6104,21 +6925,6 @@ fn text_content(
             ctx.inherited.selection_wash,
         )
     })
-}
-
-/// An element's border widths as its style declares them, for the padding box.
-pub(crate) fn border_widths(style: Option<&StyleDesc>) -> gpui::Edges<gpui::Pixels> {
-    let Some(style) = style else {
-        return gpui::Edges::default();
-    };
-    let all = style.border_width.unwrap_or(0.0);
-    let side = |width: Option<f64>| gpui::px(width.unwrap_or(all).max(0.0) as f32);
-    gpui::Edges {
-        top: side(style.border_top_width),
-        right: side(style.border_right_width),
-        bottom: side(style.border_bottom_width),
-        left: side(style.border_left_width),
-    }
 }
 
 /// Explicit `userSelect` on this node. `None` means inherit; the ancestor
@@ -6245,6 +7051,8 @@ fn apply_style_fields<'a>(mut el: StyleSink<'a>, style: &StyleDesc) -> StyleSink
         Some("center") => el = el.items_center(),
         Some("start") | Some("flex-start") => el = el.items_start(),
         Some("end") | Some("flex-end") => el = el.items_end(),
+        Some("stretch") => el = el.items_stretch(),
+        Some("baseline") => el = el.items_baseline(),
         _ => {}
     }
     match style.align_content.as_deref() {
@@ -6264,6 +7072,7 @@ fn apply_style_fields<'a>(mut el: StyleSink<'a>, style: &StyleDesc) -> StyleSink
         Some("end") | Some("flex-end") => el = el.justify_end(),
         Some("between") | Some("space-between") => el = el.justify_between(),
         Some("around") | Some("space-around") => el = el.justify_around(),
+        Some("evenly") | Some("space-evenly") => el = el.justify_evenly(),
         _ => {}
     }
     match style.align_self.as_deref() {
@@ -6379,6 +7188,11 @@ fn apply_style_fields<'a>(mut el: StyleSink<'a>, style: &StyleDesc) -> StyleSink
     if let Some(left) = style.left {
         el = el.left(gpui::px(left as f32));
     }
+    if let Some(ratio) = style.aspect_ratio {
+        if ratio > 0.0 && ratio.is_finite() {
+            el = el.aspect_ratio(ratio as f32);
+        }
+    }
     if let Some(background) = style.resolved_background() {
         el = el.bg(background);
     }
@@ -6469,16 +7283,31 @@ fn apply_style_fields<'a>(mut el: StyleSink<'a>, style: &StyleDesc) -> StyleSink
             el = el.border_color(color);
         }
     }
-    if let Some(ref shadow) = style.box_shadow {
-        if let Some(color) = crate::color::parse_color_rgba(&shadow.color) {
-            let shadow = gpui::BoxShadow::new(
-                gpui::px(shadow.offset_x as f32),
-                gpui::px(shadow.offset_y as f32),
-                color.into(),
-            )
-            .blur_radius(gpui::px(shadow.blur_radius.max(0.0) as f32))
-            .spread_radius(gpui::px(shadow.spread_radius as f32));
-            el = el.shadow(vec![shadow]);
+    match style.border_style.as_deref() {
+        Some("dashed") => el = el.border_dashed(),
+        Some("solid") => el.style().border_style = Some(gpui::BorderStyle::Solid),
+        _ => {}
+    }
+    if let Some(ref shadows) = style.box_shadow {
+        // A shadow whose colour does not parse is dropped on its own, so one
+        // bad entry does not take the rest of a list with it.
+        let shadows: Vec<gpui::BoxShadow> = shadows
+            .as_slice()
+            .iter()
+            .filter_map(|shadow| {
+                let color = crate::color::parse_color_rgba(&shadow.color)?;
+                let built = gpui::BoxShadow::new(
+                    gpui::px(shadow.offset_x as f32),
+                    gpui::px(shadow.offset_y as f32),
+                    color.into(),
+                )
+                .blur_radius(gpui::px(shadow.blur_radius.max(0.0) as f32))
+                .spread_radius(gpui::px(shadow.spread_radius as f32));
+                Some(if shadow.inset { built.inset() } else { built })
+            })
+            .collect();
+        if !shadows.is_empty() {
+            el = el.shadow(shadows);
         }
     }
     if style.outline_width.is_some() || style.outline_color.is_some() {
@@ -6571,11 +7400,122 @@ pub(crate) fn mouse_button_to_u32(button: gpui::MouseButton) -> u32 {
     }
 }
 
+/// The paint-driven events of one element, as one reporter for `on_painted`.
+///
+/// `onLayout`: its border box after the first paint with the listener, then again
+/// each time its size changes. A move without a resize reports nothing, so
+/// scrolling a list does not queue an event per row.
+///
+/// `onScrollChange`: its scroll offset each time it differs from the last paint,
+/// whatever moved it. The wheel is only one cause; a scrollbar drag or
+/// `scrollTo` moves it too, and gpui raises no event for those.
+///
+/// Events are queued after the paint that saw the change, never from inside it.
+/// The browser build calls the listener synchronously, and a handler that sets
+/// state would re-enter the frame that is being painted.
+fn paint_reporter(
+    id: u64,
+    events: &HashSet<String>,
+    ctx: &BuildCtx,
+) -> Option<crate::automation::PaintReporter> {
+    let layout = events.contains("layout");
+    let scroll = events
+        .contains("scrollChange")
+        .then(|| ctx.scroll_handles.get(&id).cloned())
+        .flatten();
+    if !layout && scroll.is_none() {
+        return None;
+    }
+    let callback = ctx.event_callback.clone()?;
+    let reports = ctx.paint_reports.clone();
+    Some(Rc::new(move |bounds, cx| {
+        if layout {
+            report_layout(id, bounds, &reports, &callback, cx);
+        }
+        if let Some(handle) = &scroll {
+            report_scroll(id, handle.offset(), &reports, &callback, cx);
+        }
+    }))
+}
+
+fn report_layout(
+    id: u64,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    reports: &SharedPaintReports,
+    callback: &EventCallback,
+    cx: &mut gpui::App,
+) {
+    let size = (
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    );
+    {
+        let mut reports = reports.borrow_mut();
+        let unchanged = reports.sizes.get(&id).is_some_and(|last| {
+            (last.0 - size.0).abs() < PAINT_REPORT_EPSILON
+                && (last.1 - size.1).abs() < PAINT_REPORT_EPSILON
+        });
+        if unchanged {
+            return;
+        }
+        reports.sizes.insert(id, size);
+    }
+    let callback = Some(callback.clone());
+    cx.defer(move |_| {
+        emit_event_full(&callback, id, "layout", |payload| {
+            payload.x = Some(f64::from(f32::from(bounds.origin.x)));
+            payload.y = Some(f64::from(f32::from(bounds.origin.y)));
+            payload.width = Some(f64::from(size.0));
+            payload.height = Some(f64::from(size.1));
+        });
+    });
+}
+
+fn report_scroll(
+    id: u64,
+    offset: gpui::Point<gpui::Pixels>,
+    reports: &SharedPaintReports,
+    callback: &EventCallback,
+    cx: &mut gpui::App,
+) {
+    let offset = (f32::from(offset.x), f32::from(offset.y));
+    {
+        let mut reports = reports.borrow_mut();
+        match reports.scrolls.get(&id).copied() {
+            // The first paint only sets the baseline.
+            None => {
+                reports.scrolls.insert(id, offset);
+                return;
+            }
+            Some(last)
+                if (last.0 - offset.0).abs() < PAINT_REPORT_EPSILON
+                    && (last.1 - offset.1).abs() < PAINT_REPORT_EPSILON =>
+            {
+                return;
+            }
+            Some(_) => {
+                reports.scrolls.insert(id, offset);
+            }
+        }
+    }
+    let callback = Some(callback.clone());
+    cx.defer(move |_| {
+        emit_event_full(&callback, id, "scrollChange", |payload| {
+            payload.scroll_x = Some(f64::from(offset.0));
+            payload.scroll_y = Some(f64::from(offset.1));
+        });
+    });
+}
+
+/// Values closer than this are the same value. Layout is deterministic, so this
+/// only absorbs float noise from fractional scale factors.
+const PAINT_REPORT_EPSILON: f32 = 0.01;
+
 /// General-purpose event emitter. Builds a default EventPayload, lets the
 /// caller customize it via a closure, then sends it through the callback.
 /// Production: queues on Node.js event loop via ThreadsafeFunction.
 /// Tests: pushes to a synchronous Vec for drainEvents().
-pub(crate) fn emit_event_full(
+pub fn emit_event_full(
     callback: &Option<EventCallback>,
     element_id: u64,
     event_type: &str,
@@ -6949,10 +7889,10 @@ pub fn apply_batch_to_tree(tree: &mut RetainedTree, bytes: &[u8]) -> BatchResult
                 tree.set_event_listener(id, event_type, has_handler);
             }
             BatchOp::SetRoot { id } => {
-                tree.root_id = Some(id);
+                tree.set_root(id);
             }
             BatchOp::SetKeyboardFocusDim { enabled } => {
-                tree.keyboard_focus_dim = enabled;
+                tree.set_keyboard_focus_dim(enabled);
             }
             BatchOp::SetCustomProp { id, key, value } => {
                 tree.set_custom_prop(id, key, value);
@@ -7309,6 +8249,11 @@ pub struct WindowOptions {
     /// Open the window as a Wayland `wlr-layer-shell` surface instead of a
     /// normal window. Linux/Wayland only; ignored elsewhere.
     pub layer_shell: Option<LayerShellOptions>,
+    /// Render inside the current terminal with the kitty graphics protocol
+    /// instead of opening a native window. The window fills the terminal, so
+    /// size and window chrome options are ignored. macOS and Linux. Defaults
+    /// to the `GPUIX_TERMINAL=1` environment variable.
+    pub terminal: Option<bool>,
 }
 
 impl Default for WindowOptions {
@@ -7334,6 +8279,7 @@ impl Default for WindowOptions {
             show: Some(true),
             app_id: None,
             layer_shell: None,
+            terminal: None,
         }
     }
 }
@@ -7586,9 +8532,9 @@ mod batch_tests {
         let mut out = format!("root={:?}\n", tree.root_id);
         for id in ids {
             let element = &tree.elements[&id];
-            let mut events: Vec<_> = element.events.iter().cloned().collect();
+            let mut events: Vec<_> = element.events().iter().cloned().collect();
             events.sort();
-            let mut props: Vec<_> = element.custom_props.iter().collect();
+            let mut props: Vec<_> = element.custom_props().iter().collect();
             props.sort_by(|(a, _), (b, _)| a.cmp(b));
             out += &format!(
                 "{id} type={} text={:?} style={:?} children={:?} parent={:?} events={events:?} props={props:?} rev={}/{}\n",
@@ -7602,6 +8548,92 @@ mod batch_tests {
             );
         }
         out
+    }
+
+    /// Whether the batch left something a frame would draw differently. The
+    /// window is only woken for these, so a wrong `false` is a stale screen and
+    /// a wrong `true` is a wasted frame.
+    fn dirty_after(tree: &mut RetainedTree, json: &str) -> bool {
+        apply(tree, json).expect("valid batch");
+        tree.take_dirty()
+    }
+
+    const MOUNT: &str = r##"[
+        ["createElement",1,"div"],["createElement",2,"text"],["createElement",3,"div"],
+        ["appendChild",1,2],["appendChild",1,3],["setRoot",1],
+        ["setStyle",1,{"width":100,"backgroundColor":"#112233"}],
+        ["setStyle",3,{"height":10}],
+        ["setText",2,"hello"],
+        ["setEventListener",3,"click",true],
+        ["setCustomProp",3,"aria-label","row"],
+        ["setCustomProp",3,"testId","row"],
+        ["setCustomProp",3,"autoFocus",true]
+    ]"##;
+
+    #[test]
+    fn mounting_marks_the_tree_dirty() {
+        let mut tree = RetainedTree::new();
+        assert!(dirty_after(&mut tree, MOUNT));
+    }
+
+    #[test]
+    fn resending_everything_unchanged_is_not_dirty() {
+        let mut tree = RetainedTree::new();
+        apply(&mut tree, MOUNT).expect("valid batch");
+        tree.take_dirty();
+
+        // The same ops again, with the style keys reordered: interning keys on
+        // raw bytes, so this reaches `set_style` as a different `Arc`.
+        let resend = r##"[
+            ["setRoot",1],
+            ["setStyle",1,{"backgroundColor":"#112233","width":100}],
+            ["setStyle",3,{"height":10}],
+            ["setText",2,"hello"],
+            ["setEventListener",3,"click",true],
+            ["setCustomProp",3,"aria-label","row"],
+            ["setCustomProp",3,"testId","row"],
+            ["setCustomProp",3,"autoFocus",true],
+            ["setKeyboardFocusDim",true],
+            ["setCustomProp",3,"missing",null]
+        ]"##;
+        assert!(!dirty_after(&mut tree, resend));
+    }
+
+    #[test]
+    fn each_kind_of_change_is_dirty() {
+        let changes = [
+            r#"[["setStyle",3,{"height":11}]]"#,
+            r#"[["setText",2,"changed"]]"#,
+            r#"[["setEventListener",3,"click",false]]"#,
+            r#"[["setEventListener",3,"mouseDown",true]]"#,
+            r#"[["setCustomProp",3,"aria-label","other"]]"#,
+            r#"[["setCustomProp",3,"aria-label",null]]"#,
+            r#"[["setCustomProp",3,"testId","other"]]"#,
+            r#"[["setCustomProp",3,"autoFocus",false]]"#,
+            r#"[["setKeyboardFocusDim",false]]"#,
+            r#"[["createElement",4,"div"]]"#,
+            r#"[["destroyElement",3]]"#,
+            r#"[["insertBefore",1,3,2]]"#,
+            r#"[["setRoot",3]]"#,
+        ];
+        for change in changes {
+            let mut tree = RetainedTree::new();
+            apply(&mut tree, MOUNT).expect("valid batch");
+            tree.take_dirty();
+            assert!(dirty_after(&mut tree, change), "{change} must repaint");
+        }
+    }
+
+    #[test]
+    fn a_rejected_batch_does_not_leave_the_tree_dirty() {
+        let mut tree = RetainedTree::new();
+        apply(&mut tree, MOUNT).expect("valid batch");
+        tree.take_dirty();
+
+        apply(&mut tree, r#"[["setText",2,"changed"],["setStyle",2,123]]"#)
+            .expect_err("malformed style");
+
+        assert!(!tree.take_dirty());
     }
 
     /// The regression test for batch atomicity. `intern_style_payload` used to
@@ -7714,7 +8746,7 @@ mod batch_tests {
                 format!(r#"[["createElement",1,"div"],["setEventListener",1,"click",{payload}]]"#);
             apply(&mut tree, &json).expect("boolean handler state");
             assert_eq!(
-                tree.elements[&1].events.contains("click"),
+                tree.elements[&1].events().contains("click"),
                 expected,
                 "hasHandler {payload}"
             );
@@ -7999,4 +9031,31 @@ mod window_options_tests {
             other => panic!("expected a layer-shell window kind, got {other:?}"),
         }
     }
+}
+
+/// Rejects fonts GPUI's text system cannot load. It unwraps the family, full and
+/// PostScript name records and aborts the whole process when one is missing, and
+/// skips a font without an "m" glyph, which would leave the family unresolvable.
+fn check_font(bytes: &[u8]) -> std::result::Result<(), String> {
+    use ttf_parser::name_id::{FAMILY, FULL_NAME, POST_SCRIPT_NAME};
+
+    let face = ttf_parser::Face::parse(bytes, 0)
+        .map_err(|error| format!("not a TrueType or OpenType font: {error}"))?;
+    for (id, what) in [
+        (FAMILY, "family"),
+        (FULL_NAME, "full"),
+        (POST_SCRIPT_NAME, "PostScript"),
+    ] {
+        let named = face
+            .names()
+            .into_iter()
+            .any(|name| name.name_id == id && name.to_string().is_some());
+        if !named {
+            return Err(format!("font has no {what} name"));
+        }
+    }
+    if face.glyph_index('m').is_none() {
+        return Err("font has no glyph for \"m\"".to_string());
+    }
+    Ok(())
 }

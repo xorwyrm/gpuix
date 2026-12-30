@@ -29,35 +29,44 @@ export interface WindowInsets extends NativeWindowInsets {
 const DEFAULT_WINDOW_SIZE: WindowSize = { width: 800, height: 600 }
 const ZERO_EDGES: EdgeInsets = { top: 0, right: 0, bottom: 0, left: 0 }
 
+const lastWindowSizes = new WeakMap<object, WindowSize>()
+
 export function readWindowSize(
   renderer: WindowSizeHost | NativeRenderer | null
 ): WindowSize {
   try {
     const size = renderer?.getWindowSize?.()
-    if (size && size.width > 0 && size.height > 0) return { ...size }
+    if (renderer && size && size.width > 0 && size.height > 0) {
+      lastWindowSizes.set(renderer, { ...size })
+      return { ...size }
+    }
   } catch {
-    // The platform window can still be opening.
+    // A failed read says nothing about the size, so keep the last good one.
+    // With none, the platform window can still be opening.
+    const last = renderer ? lastWindowSizes.get(renderer) : undefined
+    if (last) return { ...last }
   }
-  return DEFAULT_WINDOW_SIZE
+  return { ...DEFAULT_WINDOW_SIZE }
 }
 
 export function readWindowInsets(
   renderer: (WindowSizeHost & WindowInsetsHost) | NativeRenderer | null
 ): WindowInsets {
-  let size = DEFAULT_WINDOW_SIZE
+  const size = readWindowSize(renderer)
   let insets: NativeWindowInsets = {
     safeArea: ZERO_EDGES,
     ime: ZERO_EDGES,
     effective: ZERO_EDGES,
   }
   try {
-    size = renderer?.getWindowSize?.() ?? size
     insets = renderer?.getWindowInsets?.() ?? insets
   } catch {
     // The platform window can still be opening.
   }
   return {
-    ...insets,
+    safeArea: { ...insets.safeArea },
+    ime: { ...insets.ime },
+    effective: { ...insets.effective },
     keyboardTop: size.height - insets.ime.bottom,
     keyboardVisible: insets.ime.bottom > 0,
     visibleHeight: size.height - insets.effective.top - insets.effective.bottom,
@@ -121,8 +130,14 @@ export function observeSelectedText(
   subscribe: (listener: (event: EventPayload) => void) => () => void,
   callback: (text: string | null) => void
 ): () => void {
-  callback(renderer.getSelectedText() ?? null)
-  return subscribe((event) => callback(event.value ?? null))
+  const stop = subscribe((event) => callback(event.value ?? null))
+  try {
+    callback(renderer.getSelectedText() ?? null)
+  } catch (error) {
+    stop()
+    throw error
+  }
+  return stop
 }
 
 export interface FindRangesOptions {
@@ -132,7 +147,7 @@ export interface FindRangesOptions {
   wholeWord?: boolean
 }
 
-const WORD_CHAR = /[\p{Alphabetic}\p{N}_]/u
+const WORD_CHAR = /[\p{Alphabetic}\p{N}\p{M}_]/u
 
 function wordCharBefore(text: string, end: number): boolean {
   if (end <= 0) return false
@@ -147,16 +162,15 @@ function wordCharAt(text: string, start: number): boolean {
 }
 
 function fold(text: string): { folded: string; map: number[] } {
-  let folded = ""
+  const folded = text.toLowerCase()
   const map: number[] = []
+  // Contextual lowercase changes sigma's value, not its length, so scalar lengths map both.
   for (let index = 0; index < text.length;) {
     const char = String.fromCodePoint(text.codePointAt(index) ?? 0)
     const lower = char.toLowerCase()
     for (let unit = 0; unit < lower.length; unit += 1) map.push(index)
-    folded += lower
     index += char.length
   }
-  map.push(text.length)
   return { folded, map }
 }
 
@@ -172,8 +186,11 @@ export function findRanges(options: FindRangesOptions): Array<[number, number]> 
     if (at < 0) break
     from = at + needle.length
     const start = map ? map[at]! : at
-    const end = map ? map[from]! : from
+    // The final folded unit can be inside an expansion; include its complete source character.
+    const last = map ? map[from - 1]! : from - 1
+    const end = map ? last + (text.codePointAt(last)! > 0xffff ? 2 : 1) : from
     if (start >= end) continue
+    if (start < (ranges.at(-1)?.[1] ?? 0)) continue
     if (wholeWord && (wordCharBefore(text, start) || wordCharAt(text, end))) continue
     ranges.push([start, end])
   }

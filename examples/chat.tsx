@@ -10,7 +10,7 @@
  * Slow CPU: THROTTLE=utility bun --hot chat.tsx
  */
 
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   applyMacCpuThrottleFromEnv,
   Button,
@@ -20,6 +20,7 @@ import {
   DialogPopup,
   DialogPortal,
   DialogTitle,
+  isTerminal,
   motion,
   render,
   Select,
@@ -87,10 +88,17 @@ const C = {
 }
 
 const SIDEBAR_WIDTH = 252
-const TRAFFIC_LIGHT_CLEARANCE =
-  typeof process !== 'undefined' && process.platform === 'darwin' ? 86 : 8
+const HAS_TRAFFIC_LIGHTS = typeof process !== 'undefined' && process.platform === 'darwin'
+const TRAFFIC_LIGHT_CLEARANCE = 86
+const TITLEBAR_EDGE_GAP = 8
 const CONTENT_MAX_WIDTH = 720
 const TITLEBAR_HEIGHT = 48
+
+/** Room for the macOS traffic lights. A terminal window has no titlebar. */
+function TrafficLightSpacer({ inset = 0 }: { inset?: number }) {
+  const width = HAS_TRAFFIC_LIGHTS && !isTerminal() ? TRAFFIC_LIGHT_CLEARANCE : TITLEBAR_EDGE_GAP
+  return <div style={{ width: Math.max(0, width - inset), height: '100%', flexShrink: 0 }} />
+}
 
 const FONT_SANS = typeof window === 'undefined' ? 'Helvetica' : 'IBM Plex Sans'
 const FONT_MONO = typeof window === 'undefined' ? 'Menlo' : 'Lilex'
@@ -592,7 +600,7 @@ function Sidebar({
           flexShrink: 0,
         }}
       >
-        <div style={{ width: TRAFFIC_LIGHT_CLEARANCE, height: '100%', flexShrink: 0 }} />
+        <TrafficLightSpacer />
         <IconButton
           icon="sidebar"
           size={16}
@@ -1119,7 +1127,7 @@ function Header({
     >
       {collapsed && (
         <>
-          <div style={{ width: TRAFFIC_LIGHT_CLEARANCE - 8, height: '100%', flexShrink: 0 }} />
+          <TrafficLightSpacer inset={8} />
           <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <IconButton icon="sidebar" testId="sidebar-expand" onClick={onExpand} />
             <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 2 }}>
@@ -2222,6 +2230,34 @@ export function ChatApp({
     setFocusTick((value) => value + 1)
   }
 
+  const retryLastReply = () => {
+    let cut = -1
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]?.kind === 'user') {
+        cut = i
+        break
+      }
+    }
+    const lastUser = cut >= 0 ? turns[cut] : undefined
+    if (!lastUser || lastUser.kind !== 'user') return
+    const modelLabel = MODELS.find((item) => item.id === model)?.label ?? model
+    const reply = demoReply({ text: lastUser.text, modelLabel, mode })
+    setConversations((current) =>
+      current.map((conversation) =>
+        conversation.id === activeId
+          ? { ...conversation, turns: [...conversation.turns.slice(0, cut + 1), ...reply] }
+          : conversation,
+      ),
+    )
+    setTailTick((value) => value + 1)
+  }
+  // `Transcript` is memo: a fresh closure per render would re-render every row
+  // on each keystroke in the composer. The ref keeps the callback identity
+  // stable while it always runs the latest closure.
+  const retryRef = useRef(retryLastReply)
+  retryRef.current = retryLastReply
+  const onRetry = useCallback(() => retryRef.current(), [])
+
   useEffect(() => {
     if (tailTick === 0) return
     const id = listRef.current?.id
@@ -2314,27 +2350,7 @@ export function ChatApp({
           turns={turns}
           includeSafeMdx={showSafeMdx}
           listRef={listRef}
-          onRetry={() => {
-            let cut = -1
-            for (let i = turns.length - 1; i >= 0; i--) {
-              if (turns[i]?.kind === 'user') {
-                cut = i
-                break
-              }
-            }
-            const lastUser = cut >= 0 ? turns[cut] : undefined
-            if (!lastUser || lastUser.kind !== 'user') return
-            const modelLabel = MODELS.find((item) => item.id === model)?.label ?? model
-            const reply = demoReply({ text: lastUser.text, modelLabel, mode })
-            setConversations((current) =>
-              current.map((conversation) =>
-                conversation.id === activeId
-                  ? { ...conversation, turns: [...conversation.turns.slice(0, cut + 1), ...reply] }
-                  : conversation,
-              ),
-            )
-            setTailTick((value) => value + 1)
-          }}
+          onRetry={onRetry}
         />
         <Composer
           value={draft}
@@ -2469,7 +2485,7 @@ if (isEntryPoint) {
     title: 'GPUIX Chat · 1,000 messages',
     width: 1180,
     height: 820,
-    titlebarTransparent: true,
+    titlebarTransparent: process.platform !== 'win32',
     windowBackground: 'blurred',
     trafficLightX: 16,
     trafficLightY: 17,

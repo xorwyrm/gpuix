@@ -156,8 +156,8 @@ diff --git a/crates/gpui/src/debug_overlay.rs b/crates/gpui/src/debug_overlay.rs
 diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
 --- a/crates/gpui/src/elements/list.rs
 +++ b/crates/gpui/src/elements/list.rs
-@@ -1333,7 +1333,7 @@
-                 let mut item_origin = bounds.origin + Point::new(px(0.), padding.top);
+@@ -1371,7 +1371,7 @@
+                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                  item_origin.y -= layout_response.scroll_top.offset_in_item;
                  for item in &mut layout_response.item_layouts {
 -                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -165,7 +165,7 @@ diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
                          item.element.prepaint_at(item_origin, window, cx);
                      });
  
-@@ -1728,7 +1728,7 @@
+@@ -1768,7 +1768,7 @@
              }
          });
  
