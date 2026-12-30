@@ -1,6 +1,6 @@
 # GPUIX
 
-**React and Solid** for [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), Zed's GPU UI framework.
+**React and Solid** for [GPUI](https://github.com/zed-industries/gpui), Zed's GPU UI framework.
 
 Write a React or Solid tree in TypeScript. GPUIX paints it with Metal, DirectX, or Vulkan. No Electron. No web view.
 
@@ -108,8 +108,14 @@ render(<App />, { title: 'My App', width: 800, height: 600 })
 bun --hot app.tsx
 ```
 
-Use `bun --hot`, not plain `bun`. A save then remounts React on the same
-window instead of opening a second one.
+For hot reload during development, use `bun --hot` rather than plain `bun`.
+A save then remounts React on the same window instead of opening a second one.
+
+Bun is not required to run the renderer. GPUIX uses Node-API native bindings,
+and React apps also run on Node.js, as [`disktree`](https://github.com/remorses/gpuix/tree/main/disktree) does. For
+Node.js, compile TSX to JavaScript first or use a Node-compatible TSX loader.
+The `--hot` option and same-window hot-remount workflow described below are
+Bun-specific; running an app on Node.js does not provide Bun's hot reload.
 
 ### 4. Ship a binary
 
@@ -295,6 +301,39 @@ does not exist in the browser wasm build. The repo must be **public**, or
 GitHub will 404 the API. Optional: put a Cloudflare cache in front of
 `api.github.com`. Same GitHub JSON. Not a custom schema.
 
+### 7. Roll back an update
+
+`downloadAndInstall()` keeps the bundle it replaced at
+`<cache>/gpuix/updater/<bundle name>/previous`: `~/Library/Caches` on macOS,
+`$XDG_CACHE_HOME` (or `~/.cache`) on Linux. The slot is fixed rather than a
+temp dir because the installing process exits before anyone can roll back, and
+it is named after the bundle so two apps never restore each other.
+
+```tsx
+import { rollbackUpdate } from '@gpuix/native'
+
+try {
+  await rollbackUpdate()
+} catch (error) {
+  console.error(error) // "no previous version to restore"
+}
+```
+
+The restore replaces the running bundle with the kept one and consumes it, so a
+second call reports that there is nothing left to restore. Like
+`downloadAndInstall()`, it does **not** relaunch: quit after it returns, or the
+next start uses the restored files. The returned promise rejects with the
+reason when there is nothing to restore.
+
+The swap is a rename, so the bundle and the cache must be on one volume. On
+Linux an AppImage on another mount is copied instead. Either way, a failed
+swap puts the kept bundle back, so the app always has something to start.
+
+**Windows cannot roll back.** The NSIS and WiX installers run in their own
+process and replace the installation out of reach, so `rollbackUpdate()` always
+rejects there and says to **reinstall the previous version**. Keep the previous
+installer if you need that path.
+
 ### Start from the example app
 
 [`example-app/`](https://github.com/remorses/gpuix/tree/main/example-app) is a complete todo app in one file, with `dev`,
@@ -321,6 +360,7 @@ gpuix completions install
 | **chat** | `bun --hot chat.tsx` | A GPUIX app: transparent titlebar, animated sidebar, per-thread transcripts, demo replies, composer, `<markdown>` |
 | **timeline** | `bun --hot timeline.tsx` | A video-editor timeline: clip dragging, edge trimming with snapping, playhead scrubbing, marquee selection, zoom under the pointer, and a two-axis pan with a frozen ruler and track column |
 | **mail** | `bun --hot mail.tsx` | A Superhuman-style mail client: three panes, thread list, and a Framer newsletter |
+| **video player** | `bun --hot video-player.tsx [file-or-url]` | A video player with sound: [Mediabunny](https://mediabunny.dev) decodes through WebCodecs (`@napi-rs/webcodecs`), each frame is uploaded to an `<img>` with `setImagePixels`, and audio plays through `node-web-audio-api`. Play, pause, skip, mute, and a scrubbable seek bar |
 | **disktree** | `npx disktree [dir]`, source in [`disktree/`](https://github.com/remorses/gpuix/tree/main/disktree) | A port of [tobi/disktree](https://github.com/tobi/disktree) published to npm: scans a folder or the whole disk on worker threads, draws a translucent treemap on a frosted window, and ranks what could go |
 | **native-text** | `bun --hot native-text.tsx` | The three native text components with a tab switcher |
 | **counter** | `bun --hot counter.tsx` | The smallest possible app: state, events, hover |
@@ -339,7 +379,18 @@ tar -xzf example-chat-aarch64-apple-darwin.tar.gz
 
 The archive keeps the executable bit, so there is no `chmod` step. macOS may still block the unsigned binary the first time. Right-click the file, choose **Open**, and confirm.
 
-On Windows, download `example-chat-x86_64-pc-windows-msvc.exe` and double-click it. On Linux, the file is `example-chat-x86_64-unknown-linux-gnu.tar.gz`.
+On Windows, download `example-chat-x86_64-pc-windows-msvc.exe` for x64 or
+`example-chat-aarch64-pc-windows-msvc.exe` for ARM64 and double-click it. On Linux,
+the file is `example-chat-x86_64-unknown-linux-gnu.tar.gz`.
+
+The chat and disktree desktop examples keep the native Windows title bar for
+dragging, minimizing, maximizing, and closing the window. Other platforms keep
+their existing custom chrome.
+
+disktree reveals the selection in Finder on macOS or Explorer on Windows.
+On Linux it opens the selected folder, or a file's parent folder, with
+`xdg-open`. A file-manager launch failure appears in the selection panel
+without stopping the app.
 
 The web example bundles the same React app and reconciler as the desktop chat
 example. wasm-bindgen exposes mutations and event callbacks to the existing
@@ -610,6 +661,9 @@ toolchain and no submodule.
 2. Node.js 18+
 3. Xcode with Metal Toolchain (macOS)
 
+The `cli/` and `disktree/` builds use Node.js to set executable permissions on
+Unix. Windows needs no `chmod` command.
+
 ```bash
 # Install Metal Toolchain if needed
 xcodebuild -downloadComponent MetalToolchain
@@ -636,6 +690,50 @@ bun run build
 cd ../../examples
 bun --hot counter.tsx
 ```
+
+### Windows ARM64 source builds
+
+**Windows builds cover x64 and ARM64.** CI builds ARM64 on GitHub's
+`windows-11-arm` runner, tests the native addon with ARM64 Node.js and Bun,
+and includes it in the native npm packages and standalone chat release assets.
+Use an ARM64 runtime to load the ARM64 addon; the loader selects the package
+from the runtime's architecture, not the machine's architecture.
+
+In Visual Studio Installer, install **Desktop development with C++**, the
+ARM64 MSVC tools, a Windows SDK, C++ Clang tools, and CMake. Open a developer
+PowerShell with those tools available. [ring requires Clang for Windows ARM64](https://github.com/briansmith/ring/blob/main/BUILDING.md).
+
+If `clang` is not on `PATH`, add Visual Studio's ARM64 LLVM directory:
+
+```powershell
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -products '*' -property installationPath
+$llvm = Join-Path $vs 'VC\Tools\Llvm\ARM64\bin'
+if (!(Test-Path "$llvm\clang.exe")) { throw 'Install the ARM64 Clang tools in Visual Studio Installer' }
+$env:PATH = "$llvm;$env:PATH"
+
+node -p 'process.arch' # must print arm64
+bun -p 'process.arch'  # must print arm64
+clang --version
+cmake --version
+
+rustup target add aarch64-pc-windows-msvc
+$env:CARGO_BUILD_TARGET = 'aarch64-pc-windows-msvc'
+bun install
+Push-Location packages/native
+bun run build
+Pop-Location
+Push-Location packages/react
+bun run build
+Pop-Location
+Push-Location packages/solid
+bun run build
+Pop-Location
+```
+
+Run these commands from a repository checkout with the pinned `zed/` submodule
+already initialized, as in the build steps above. Matching runtime and addon
+architectures is required; renaming an x64 binary does not make it ARM64.
 
 ## Usage
 
@@ -675,12 +773,25 @@ terminal.
 | Option | Values | Purpose |
 |---|---|---|
 | `titlebarTransparent` | boolean | Hide the native titlebar so the app draws chrome under the traffic lights |
-| `windowBackground` | `"opaque"` (default), `"transparent"`, `"blurred"` | Window fill. `"blurred"` is the macOS vibrancy backdrop |
+| `windowBackground` | `"opaque"` (default), `"transparent"`, `"blurred"` | Window fill. `"blurred"` is the macOS vibrancy backdrop. In a terminal both non-opaque values let the terminal's background show through |
 | `trafficLightX` / `trafficLightY` | pixels | Traffic-light origin. The chat example uses `(16, 17)` |
 | `transparent` | boolean | Same as `windowBackground: "transparent"` when that option is unset |
 | `appName` | string | Name inside the macOS `Hide X` and `Quit X` items. Defaults to `title` |
 | `focus` | boolean, default `true` | `false` opens the window behind the active app, like `open -g` |
 | `show` | boolean, default `true` | `false` opens the window hidden. Call `activateWindow()` to reveal it |
+| `terminal` | boolean, default `GPUIX_TERMINAL=1` | Render inside the current terminal instead of a native window. See [Run in a terminal](#run-in-a-terminal) |
+
+On macOS, `"blurred"` blurs the desktop behind the window but does not add a
+light tint. Paint a translucent light background when building a light UI:
+
+```tsx
+render(<div style={{ backgroundColor: '#F4F2FAD9', width: '100%', height: '100%' }} />, {
+  windowBackground: 'blurred',
+})
+```
+
+The final colour depends on what is behind the window. A tint that looks light
+over wallpaper can look gray over a dark app. GPUIX cannot set the blur radius.
 
 Call it again after a save and it remounts the tree on the same window.
 
@@ -755,11 +866,147 @@ function Reveal() {
 
 Outside React, call it on the renderer that `createRenderer()` returned.
 
+### Run in a terminal
+
+`terminal: true` renders the app **inside the terminal** it was started from,
+with the kitty graphics protocol. No native window opens. The same React tree,
+layout, text and GPU paint run; only the surface changes.
+
+```tsx
+render(<App />, { terminal: true })
+```
+
+```bash
+GPUIX_TERMINAL=1 bun app.tsx   # same, without changing the code
+```
+
+```
+GPUI scene ──► offscreen Metal / wgpu render ──► RGBA in POSIX shared memory
+                                                   │ ~100 byte escape code
+                                                   │ (over SSH: the frame itself, zlib + base64)
+                                                   ▼
+                          terminal (kitty, Ghostty) ──► mouse, keys, paste, resize ──► React
+```
+
+- **Terminals**: kitty and Ghostty. WezTerm is untested and likely cannot read
+  shared memory frames on macOS. VS Code works with the setup below. Zed's
+  terminal has no graphics protocol, so the screen stays blank
+- **Platforms**: macOS and Linux. Windows throws
+- **Size**: the window fills the terminal and follows its resizes. `width`,
+  `height` and window chrome options are ignored
+- **Background**: `windowBackground: 'transparent'` or `'blurred'` sends
+  unpainted and translucent pixels with their alpha, so the terminal's own
+  background shows behind the app. See **Blurred wallpaper** below
+- **Input**: hover, clicks, drag, scroll, keys with key-up, paste and focus
+  come from SGR pixel mouse reports and the kitty keyboard protocol
+- **Quit**: ctrl-c, even when a text field has focus. The terminal is restored
+  on quit, SIGTERM, SIGINT, a native panic and `process.exit()`
+- **Logs**: stdout and stderr are held while the app runs and printed after it
+  exits. Printing into the screen would scroll the frame away. On Node, a
+  stream that already printed before `render()` keeps writing to the terminal;
+  run `node app.mjs > app.log 2>&1` if you log before mounting. Bun has no such
+  limit
+- **Clipboard**: copy writes the system clipboard with OSC 52. Paste with the
+  terminal's own paste shortcut
+- **Hot reload**: `bun --hot app.tsx` remounts React in the same terminal on
+  save, like it does in a native window
+- **Memory**: slightly less than a native window of the same size, because
+  there are no window surfaces. The terminal keeps its own copy of each frame,
+  so the machine as a whole saves about nothing
+
+Memory of a small app (Activity Monitor footprint, Apple Silicon, 800x480
+window at 2x):
+
+| State | Native window | Terminal |
+|---|---|---|
+| Idle | 80 MB | 66 MB |
+| Redrawing every 100 ms | 178 MB | 161 MB |
+
+The jump when redrawing is Metal driver memory, the same in both modes. The
+difference is the window's drawable surfaces, so it grows with the window size.
+
+**SSH works.** On the same machine frames go through shared memory. When the
+terminal cannot open it (SSH, a container), the app finds out at startup and
+sends frames inline, compressed. In kitty and Ghostty 1.4+ only the regions that
+changed are sent: a hover or a keystroke is a few KB. Terminals that cannot edit
+a shown image (Ghostty 1.3, WezTerm) get the whole frame each time, about 120 KB
+at 1600x960, so expect fewer frames per second on a slow link. tmux is not
+supported.
+
+```bash
+ssh -t my-server 'GPUIX_TERMINAL=1 bun app.tsx'   # -t: the app needs a tty
+```
+
+**VS Code needs one setting.** Its terminal supports kitty graphics since
+1.110, but images are **off by default**, and then the app paints a blank
+screen. Turn them on in `settings.json`:
+
+```jsonc
+{
+  "terminal.integrated.enableImages": true,
+  // images need the WebGL renderer, so leave this on "auto" or "on"
+  "terminal.integrated.gpuAcceleration": "auto"
+}
+```
+
+VS Code cannot read shared memory, so frames go inline, like over SSH. Expect
+fewer frames per second than in kitty or Ghostty.
+
+**Blurred wallpaper comes from the terminal.** The kitty graphics protocol has
+no escape code that sets a terminal's opacity or blur. Those are terminal
+settings. GPUIX sends each pixel's alpha, so a terminal that is already
+translucent shows its blurred wallpaper wherever the app leaves the background
+clear:
+
+```tsx
+render(<div style={{ backgroundColor: '#14141480', width: '100%', height: '100%' }} />, {
+  terminal: true,
+  windowBackground: 'blurred',
+})
+```
+
+```conf
+# kitty.conf
+background_opacity 0.6
+background_blur 32
+
+# ghostty config
+background-opacity = 0.6
+background-blur = true
+```
+
+- `"transparent"` and `"blurred"` behave the same in a terminal. The blur, if
+  any, comes from the terminal's `background_blur` / `background-blur`
+- `"opaque"` (the default) sends every pixel opaque. Unpainted pixels are
+  black, as in a native window
+- GPUI renders premultiplied colour. GPUIX converts each frame to straight
+  RGBA, like a decoded PNG, before it sends it
+- Whether a transparent image pixel reaches the desktop is up to the terminal.
+  The protocol only promises alpha blending with the cells under the image,
+  and kitty applies `background_opacity` only to cells with the default
+  background colour
+
+**No titlebar.** A terminal has no macOS traffic lights, so space reserved for
+them becomes an empty gap. `isTerminal()` tells the app, and it is a plain
+function, not a hook: the answer never changes after the window opens.
+
+```tsx
+import { isTerminal } from '@gpuix/react' // or '@gpuix/solid'
+
+function TrafficLightSpacer() {
+  const macWindow = process.platform === 'darwin' && !isTerminal()
+  return <div style={{ width: macWindow ? 86 : 8, height: '100%', flexShrink: 0 }} />
+}
+```
+
+Call it while rendering, not at module scope: it is `false` until `render()`
+opened the window.
+
 ### Window controls
 
-The desktop renderer exposes GPUI's native minimize, zoom, and fullscreen
-operations. Reach them through `useGpuixRequired()` or the renderer returned by
-`createRenderer()`.
+The desktop renderer exposes GPUI's native minimize, zoom, fullscreen, and
+resize operations. Reach them through `useGpuixRequired()` or the renderer
+returned by `createRenderer()`, in React and Solid alike.
 
 ```tsx
 function WindowControls() {
@@ -769,14 +1016,81 @@ function WindowControls() {
       <div onClick={() => renderer.minimizeWindow?.()}>Minimize</div>
       <div onClick={() => renderer.zoomWindow?.()}>Zoom</div>
       <div onClick={() => renderer.toggleFullscreen?.()}>Fullscreen</div>
+      <div onClick={() => renderer.resizeWindow?.(1024, 768)}>1024 × 768</div>
     </div>
   )
 }
 ```
 
-`minimizeWindow()`, `zoomWindow()`, and `toggleFullscreen()` work on macOS,
-Windows, Linux, and FreeBSD. `zoomWindow()` uses the platform's native zoom or
-maximize operation. These methods are not available in the browser renderer.
+`resizeWindow(width, height)` sets the content size in logical pixels,
+excluding the platform title bar, so it matches `getWindowSize()`. Both values
+must be positive and finite, or it throws. The platform applies the resize
+asynchronously and may clamp it to the screen, so read the result from
+`useWindowSize()` or `getWindowSize()` after the next frame.
+
+`isFullscreen()` returns whether the window is in native fullscreen. It is a
+plain call, not reactive, so read it when you need it, for example to label a
+fullscreen button after a click.
+
+These methods work on macOS, Windows, Linux, and FreeBSD. `zoomWindow()` uses
+the platform's native zoom or maximize operation. They are not available in the
+browser renderer. In terminal mode, `resizeWindow()` does nothing, because the
+terminal decides the size.
+
+### Notifications
+
+`notify()` posts an OS notification through GPUI: `UNUserNotificationCenter`
+on macOS, a toast on Windows, and the XDG notification service on Linux.
+
+```tsx
+const renderer = useGpuixRequired()
+
+renderer.setAppIdentity?.('com.acme.notes', 'Notes') // once, at startup
+renderer.onNotificationResponse?.(({ tag, actionId }) => {
+  if (tag === 'upload-1' && actionId === 'open') openUploads()
+})
+renderer.notify?.({
+  tag: 'upload-1',
+  title: 'Upload complete',
+  body: '3 files',
+  actions: [{ id: 'open', label: 'Open' }],
+})
+renderer.dismissNotification?.('upload-1')
+```
+
+- **`tag` is the notification's identity.** Posting the same tag again replaces
+  the earlier one where the platform supports it, and the response carries it
+  back. `actionId` is absent when the reader clicked the body.
+- **Delivery is best-effort.** macOS asks for permission on the first post, and
+  a denied permission or a missing notification service is a silent no-op.
+  There is no permission query to call.
+- **Windows needs `setAppIdentity()`** before the first post. The identifier
+  becomes the AppUserModelID, and toasts without one are dropped. It is not
+  `appName` (macOS menu items) or `appId` (the Wayland/X11 window class).
+- Linux shows actions only when the notification daemon supports them.
+- A later `onNotificationResponse()` replaces the handler. These methods are not
+  available in the browser renderer.
+
+### Window measurements
+
+**Snapshots** from `readWindowSize(renderer)` and `readWindowInsets(renderer)`
+are independent objects, including each nested inset. Changing one cannot
+change another read, another inset field, or the renderer's own values.
+
+```ts
+import { readWindowSize, readWindowInsets } from '@gpuix/native/host'
+
+readWindowSize(null) // { width: 800, height: 600 }
+readWindowInsets(null).keyboardVisible // false
+```
+
+Missing or not-yet-open windows use the default size and zero insets. When a
+read fails after an earlier success, `readWindowSize` keeps the last size it
+read for that renderer, so `observeWindowSize` never reports a resize that did
+not happen.
+`observeWindowSize` and `observeWindowInsets` deliver these same snapshots;
+React's `useWindowSize` / `useWindowInsets` and Solid's `createWindowSize` /
+`createWindowInsets` use the shared readers.
 
 ### File picker
 
@@ -813,6 +1127,16 @@ On the current Windows GPUI backend, the system dialog does not distinguish
 cancellation from other `IFileDialog::Show` errors, so both resolve with
 `null`. This needs a fix in GPUI before GPUIX can report those errors.
 
+**While the dialog is open**, on Windows it blocks GPUI's UI thread until it closes. Calls that need
+that thread (`getScrollOffset`, `getListScrollTop`, `getFocusedElementId`,
+`getDebugFrameOverlay*`, `setImage`, `setImagePixels`, `registerFont`, the
+`simulate*` input calls, the `clock*` calls, and any read with `forceRender`)
+wait 2 seconds, then throw `Timed out after 2 seconds waiting for ...`.
+
+`getWindowSize`, `getElementBounds`, `getElementsAt` and `getAutomationTree`
+answer from the last painted frame without the UI thread, so they keep working
+while a dialog is open.
+
 | Platform | `focus: false` | `show: false` |
 |---|---|---|
 | macOS | window orders in front without becoming key, like `open -g` | honored |
@@ -823,6 +1147,64 @@ The process still gets a **Dock icon** on macOS. GPUI sets the regular
 activation policy, so there is no menu-bar-agent mode yet. For a real
 background daemon, run the app from a `launchd` agent in
 `~/Library/LaunchAgents/`; launchd never activates the process.
+
+### Clipboard
+
+`writeToClipboard(text)` and `readFromClipboard()` are renderer methods, like
+`setWindowTitle()`. They are commands, not state: nothing re-renders when the
+clipboard changes. Same call from `@gpuix/react` and `@gpuix/solid`:
+
+```tsx
+function CopyButton({ text }: { text: string }) {
+  const renderer = useGpuixRequired()
+  return <div onClick={() => renderer.writeToClipboard?.(text)}>Copy</div>
+}
+
+const pasted = useGpuixRequired().readFromClipboard?.() // string | null
+```
+
+- A read returns the clipboard's text, or `null` when it holds no text at all:
+  the clipboard is empty, or it holds an image or files. A file list never
+  reads as paths.
+- Both calls are **synchronous**. GPUI reads the platform clipboard directly,
+  so there is no promise to await. On Windows and Linux the call runs on the
+  UI thread while JavaScript waits for the answer.
+- An empty string is a real entry: `writeToClipboard('')` clears the clipboard
+  and reads back as `''`. Only plain text is written and read.
+- The terminal renderer writes through OSC 52 and keeps a local copy, so a read
+  there only returns text this app wrote. The browser renderer has no
+  clipboard methods.
+
+### Custom fonts
+
+`registerFont()` makes a font that is not installed on the machine available to
+`fontFamily`. It takes the bytes of a **TrueType or OpenType** file (`.ttf` or
+`.otf`).
+
+```tsx
+import { readFileSync } from 'node:fs'
+import { useGpuixRequired } from '@gpuix/react'
+
+function LoadFonts() {
+  const renderer = useGpuixRequired()
+  useEffect(() => {
+    renderer.registerFont?.(readFileSync('./Inter-Regular.ttf'))
+  }, [renderer])
+  return <div style={{ fontFamily: 'Inter' }}>Hello</div>
+}
+```
+
+Text that already named the family repaints with the font once it is
+registered, so there is no need to register before the first render. Register
+every weight and style of a family you use; text picks the closest one.
+
+The font must have family, full and PostScript names and a glyph for `"m"`.
+GPUI aborts the process on a font without the names, and silently drops a font
+without the glyph, so `registerFont()` throws for both and for bytes that are
+not a font. Fonts load into the process and last until it exits.
+
+WOFF and WOFF2 are not supported; convert them to TrueType first. The browser
+renderer does not have this method, use `FontFace` there.
 
 ### Let an agent drive the app
 
@@ -1002,11 +1384,20 @@ This is a remount, not React Refresh. Keeping hook state needs Bun to inject
 
 Native `.node` edits still need a rebuild. See [Developing the Rust side](#developing-the-rust-side).
 
-On **macOS**, `startFrameLoop` calls `renderer.tick()` at a fixed rate (~125fps by
-default). Each tick drains only ready AppKit events and Core Foundation sources,
-then returns without waiting for the next native wake. Bun timers, sockets, promises,
-and PTY callbacks can run between ticks. Pass `{ frameMs }` to change the rate, and
-call `.stop()` on the returned handle to end it.
+On **macOS**, `startFrameLoop` calls `renderer.tick()` when GPUI's display link
+queues a frame, instead of polling every 8 ms. Each tick drains only ready AppKit
+events and Core Foundation sources, then returns without blocking JavaScript I/O.
+Wakes coalesce while JavaScript is busy. A 100 ms fallback timer pumps events
+when no display wake arrives, such as when the window is hidden or occluded.
+Input waits for the next pump, not a separate input wake. This improves frame
+pacing; it does not eliminate idle CPU use while the display link is running.
+
+Pass `{ frameMs }` to `startFrameLoop` to use fixed-rate timer polling instead.
+Call `.stop()` on the returned handle to clear the wake callback and timer.
+For manual pumping, `renderer.setFrameWakeCallback(() => renderer.tick())`
+registers a weak callback after `init()`. It returns `true` on macOS and `false`
+on other platforms. Pass `null` to unregister; an already queued callback may
+still arrive. Manual callers must also pump when the display link is stopped.
 
 A **runtime throw does not freeze the window.** The frame loop catches errors from
 `tick()`, native event callbacks catch throws from React handlers, and `render()`
@@ -1023,6 +1414,11 @@ can `process.exit`, matching macOS. All platforms use GPUI's native platform,
 window, renderer, input, scroll, clipboard, keyboard, and IME implementations.
 The embedded macOS run-loop extension comes from the pinned GPUIX fork. CI runs
 the full React and example test suites through DirectX on Windows.
+
+On **Linux**, the native addon enables both Wayland and X11. GPUI selects
+Wayland when `WAYLAND_DISPLAY` is non-empty, otherwise X11 when `DISPLAY` is
+non-empty. To use X11 under XWayland, start the app with
+`env -u WAYLAND_DISPLAY bun app.tsx`. `ZED_HEADLESS` must be unset for a window.
 
 > [!IMPORTANT]
 > On macOS, never drive `tick()` from a `setImmediate` loop. That spins at tens of thousands of
@@ -1546,6 +1942,14 @@ child list is never shifted twice.
 
 The children form still creates every React child, so a 10,000-row `turns.map` is slow to mount. Pass `itemCount` and `windowStart` and render only that slice to mount a window too. Collections with millions of rows still need application-level paging or a data-owning native element.
 
+React releases temporary child-placement lists after a subtree mounts. A
+5,000-turn chat retained 45.6 MiB of JS heap instead of 47.7 MiB; windowed
+lists avoid those host nodes altogether.
+
+Native host elements keep their event and custom-prop maps only when needed.
+On a 75,000-element chat, the retained Rust tree used 33.6 MB instead of
+44.5 MB. This changes memory use, not the event or prop API.
+
 ### Keep scroll fast
 
 A wheel event notifies the window view. GPUI then rebuilds the **visible**
@@ -1707,6 +2111,51 @@ that height. An explicit `height` still overrides both.
 />
 ```
 
+### Scrollbars
+
+A container with `overflow: 'scroll'` scrolls but draws no scrollbar. Give it a
+`scrollbarColor` and gpuix paints a thumb over its content, on each axis that has
+more to show:
+
+```tsx
+<div style={{ height: 300, overflow: 'scroll', scrollbarColor: '#8884', scrollbarWidth: 6 }}>
+  {rows}
+</div>
+```
+
+`scrollbarWidth` is the thickness in px and defaults to 6. The thumb is as long
+as the viewport is of the content (never under 20px), fully rounded, and sits
+on the right edge, or the bottom for sideways scrolling, leaving the corner free
+when both show. It is painted from the scroll offset in the frame the content
+moves, so a wheel tick costs nothing beyond that frame. It is a drawing, not a
+control: it takes no pointer input, so it cannot be dragged. It applies to
+`overflow: 'scroll'` containers and to `<virtual-list>`. A list's thumb comes
+from the heights the list has measured (and `estimatedItemHeight` for rows it has
+not reached), the same totals it scrolls by, so it only runs along the right edge
+and its length settles as rows are measured. `padding` on a `<virtual-list>` insets
+its rows on all four sides, and the thumb stays at the list's own edge, past the
+padding, where a browser puts a padded scroller's scrollbar.
+
+### Give memory back when idle
+
+A JavaScript engine collects on allocation pressure, so after a burst of work
+(the first mount, opening a large screen) the heap stays at its peak until the
+next burst. `collectGarbageWhenIdle()` runs one full collection once the app has
+stopped committing for a while, then waits for the next burst.
+
+```tsx
+import { collectGarbageWhenIdle } from '@gpuix/react'
+
+const stop = collectGarbageWhenIdle() // checks every 5s, collects after two quiet checks
+```
+
+It uses `Bun.gc(true)`, or `gc()` where Node runs with `--expose-gc`, and does
+nothing in a runtime that has neither. Quiet means no mutation batch reached a
+renderer and the process is under half a core. The batch count decides, not CPU
+alone, because a focused text field blinks its caret in native code and redraws
+twice a second. Pass `activity`, `collect`, `checkMs`, `quietChecks` or
+`busyCpu` to change what it watches or how often.
+
 ### Input in a search pill
 
 `<input>` has **no default inner padding** and paints text at the top of its
@@ -1756,16 +2205,39 @@ PascalCase. `"none"` and `"presentation"` produce no node.
 </div>
 ```
 
-| Prop               | GPUI / AccessKit                          |
-| ------------------ | ----------------------------------------- |
-| `role`             | `.role(Role::…)`                          |
-| `aria-label`       | accessible name                           |
-| `aria-description` | extra description after name, role, value |
-| `aria-id`          | `AXIdentifier` / UIA AutomationId         |
-| `aria-expanded`    | expanded state                            |
-| `aria-selected`    | selected state                            |
-| `aria-valuetext`   | string value                              |
-| `aria-level`       | heading level                             |
+| Prop                | GPUI / AccessKit                          |
+| ------------------- | ----------------------------------------- |
+| `role`              | `.role(Role::…)`                          |
+| `aria-label`        | accessible name                           |
+| `aria-description`  | extra description after name, role, value |
+| `aria-id`           | `AXIdentifier` / UIA AutomationId         |
+| `aria-expanded`     | expanded state                            |
+| `aria-selected`     | selected state                            |
+| `aria-valuetext`    | string value                              |
+| `aria-valuenow`     | numeric value                             |
+| `aria-valuemin`     | minimum numeric value                     |
+| `aria-valuemax`     | maximum numeric value                     |
+| `aria-level`        | heading level                             |
+| `aria-keyshortcuts` | keyboard shortcut hint                    |
+| `aria-placeholder`  | placeholder text                          |
+| `aria-checked`      | toggled: `true`, `false`, or `"mixed"`    |
+| `aria-pressed`      | toggled: `true`, `false`, or `"mixed"`    |
+| `aria-orientation`  | `"horizontal"` or `"vertical"`            |
+| `aria-posinset`     | position in a set                         |
+| `aria-setsize`      | size of a set                             |
+| `aria-rowindex`     | row index                                 |
+| `aria-colindex`     | column index                              |
+| `aria-rowcount`     | row count                                 |
+| `aria-colcount`     | column count                              |
+
+Set and table values are positive integers; a numeric value must be finite.
+Anything else is ignored, never a panic, and an unknown `role` token falls back
+to the element's default role.
+
+`aria-activedescendant` is **not** mapped. The web prop is a container-side id
+reference, while GPUI's `aria_active_descendant()` takes no argument and is set
+on the *selected child*. `aria-invalid`, `aria-required`, `aria-modal`,
+`aria-current`, and `aria-haspopup` have no builder in the pinned GPUI fork.
 
 Native defaults, so common elements are not silent:
 
@@ -2210,17 +2682,91 @@ A filled child of a click target (switch thumb, radio dot, check icon) needs
 **`pointerEvents: "none"`**, or it eats the parent's click. For Select and
 Combobox rows, use the item primitive's `asChild` prop instead.
 
+### Portals
+
+`createPortal(children, target)` mounts `children` as the children of an element
+that is already mounted, wherever the calling component sits in the tree. Use it
+for a toast layer, a drag preview, or any content that belongs to another part of
+the window. Context still flows from the caller, as in React DOM.
+
+Take `target` from a `ref` and render the portal once it is set. A portal into an
+element that has not mounted has nowhere to attach.
+
+```tsx
+import { createPortal, type PublicInstance } from '@gpuix/react'
+
+function Screen() {
+  const [layer, setLayer] = useState<PublicInstance | null>(null)
+  return (
+    <>
+      <div ref={setLayer} style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }} />
+      <Sidebar>{layer && createPortal(<Toast />, layer)}</Sidebar>
+    </>
+  )
+}
+```
+
+The portal's children are appended after whatever the target already holds, and
+React keeps them in key order among themselves. `target` must belong to the same
+root as the component that calls `createPortal`.
+
+For floating menus that must paint above a `<virtual-list>`, use
+[`<anchored>`](#overlay-menus) rather than a portal: a portal changes where
+elements live in the tree, not the order gpui paints them in.
+
 ### Measure an element
 
 `getElementBounds(id)` returns the last painted box, or `null` if that node did
 not paint. It works on the live `GpuixRenderer` and on the test renderer.
 Bounds are recorded during **paint**, so read them after a frame, not in the
-same commit as mount.
+same commit as mount. The box is the element's border box, like a DOM
+`getBoundingClientRect`.
 
 ```tsx
 const box = renderer.getElementBounds?.(ref.current.id)
 // { x, y, width, height }
 ```
+
+The read is free: it never draws a frame. On Windows and Linux the UI thread
+publishes each finished frame (bounds and window size) for the JS thread, so
+`getElementBounds`, `getElementsAt`, `getAutomationTree` and `getWindowSize`
+answer from it without a UI-thread round trip, and polling them leaves an idle
+window at 0 frames per second. Before the first frame, bounds are empty.
+
+Pass `true` as the last argument to draw a frame first and read the result of
+that frame. The default read is the last painted frame, which can lag a commit
+that has not painted yet.
+
+```tsx
+renderer.getElementBounds?.(id, true)       // fresh bounds
+renderer.getElementsAt?.(x, y, true)
+renderer.getAutomationTree?.(true)
+renderer.getWindowSize?.(true)
+```
+
+`forceRender` behaves the same on macOS, Windows and Linux. It costs one frame
+per call, so use it for one-off checks and automation, not polling. The
+automation client forces a render for its own reads. The test renderer always
+paints before it reads, so it ignores the argument. On Windows and Linux a
+forced read needs the UI thread, so it times out while one is blocked.
+
+### Find what is under a point
+
+`getElementsAt(x, y)` returns the ids of the elements whose last painted box
+holds a window point, topmost first, like the DOM's `elementsFromPoint`. It
+works on the live `GpuixRenderer` and on the test renderer.
+
+```tsx
+const [topmost] = renderer.getElementsAt?.(event.x, event.y) ?? []
+```
+
+It answers from the last frame, so an element that did not paint (hidden, or
+outside a virtual list's window) is never listed. `overflow: hidden` and
+`scroll` clip what lies outside them, `pointer-events: none` is skipped (and
+inherited, until a child sets `auto`), and a deferred
+[`<anchored>`](#overlay-menus) layer comes first, ordered by `priority`,
+because gpui paints it after the tree and outside the clip of its ancestors.
+Beyond that, tree order is paint order: gpuix has no z-index.
 
 ### Button
 
@@ -2399,6 +2945,20 @@ It fires once when the selected ranges change, including a clear to empty
 
 The payload is a normal `EventPayload`. `value` is the joined selected text.
 
+**Custom hosts** can use `observeSelectedText(renderer, subscribe, callback)`
+from `@gpuix/native/host` (also re-exported by both adapters). `subscribe`
+attaches a listener for selection-change payloads and returns an unsubscribe
+function. The helper subscribes before reading and delivering the initial
+selection, so synchronous changes made by that callback are not lost.
+
+```ts
+const stop = observeSelectedText(renderer, subscribe, (text) => console.log(text))
+stop()
+```
+
+An absent selection is `null`. If the initial read or callback throws, the
+helper unsubscribes before propagating the error.
+
 Selection works because each painted text element registers itself into a
 per-frame registry in **paint order**, which is document order. A drag anchored
 in one element resolves against that registry into per-element spans: partial in
@@ -2479,7 +3039,7 @@ for those.
 |---|---|
 | `query` | substring to match, case-insensitive by default |
 | `caseSensitive` | exact case only |
-| `wholeWord` | neither neighbour may be alphanumeric or `_` |
+| `wholeWord` | neither neighbour may be Unicode Alphabetic, a number, a mark, or `_` |
 | `ranges` | explicit `[start, end)` UTF-16 pairs |
 | `color` / `activeColor` | any CSS colour; defaults come from the theme |
 | `activeIndex` | which match gets `activeColor`, for a find cursor |
@@ -2493,8 +3053,22 @@ persistent mention tint. Later entries draw on top.
 
 Matches are **non-overlapping** and leftmost-first. Case-insensitive matching
 uses Unicode **lowercasing**, not full case folding, so `ﬀ` does not match `ff`.
-A word boundary is any code point that is not Unicode Alphabetic, a digit,
-or `_`.
+Text and query both lowercase as whole strings, including Greek final sigma.
+Matches inside a lowercase expansion cover the complete original character.
+Returned ranges stay non-overlapping in the original text.
+
+```ts
+findRanges({ text: 'ΟΣ', query: 'ΟΣ' }) // [[0, 2]]
+findRanges({ text: 'İ', query: 'i' })   // [[0, 1]], covers the original İ
+```
+
+A **word boundary** is any code point that is not Unicode Alphabetic, a number,
+a combining mark, or `_`. This does not normalize accents or remove them:
+
+```ts
+findRanges({ text: 'cafe\u0301', query: 'cafe', wholeWord: true }) // []
+findRanges({ text: 'cafe\u0301', query: 'cafe\u0301', wholeWord: true }) // [[0, 5]]
+```
 
 A match never crosses a line, exactly like browser find. It **does** cross the
 several host nodes React creates for one interpolated line, which matters more
@@ -2720,6 +3294,163 @@ Bash, TOML, YAML, Markdown, HTML, CSS, C.
 | `anchored`      | Positioned overlay                               |
 | `canvas`        | Custom drawing (planned)                         |
 
+### Your own native elements
+
+A Rust crate can add its own GPUI component as an element. The crate builds its
+own Node addon that links `gpuix-native`, registers the element at load time,
+and replaces the prebuilt `@gpuix/native` binary.
+[`example-rust-native-element/`](./example-rust-native-element) is a complete
+crate with an end-to-end test.
+
+```rust
+use gpuix_native::gpui;
+use gpuix_native::{CustomElement, CustomElementFactory, CustomRenderContext, GpuixView};
+
+struct Greeting {
+    name: String,
+}
+
+impl CustomElement for Greeting {
+    fn render(
+        &mut self,
+        ctx: CustomRenderContext,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<GpuixView>,
+    ) -> gpui::AnyElement {
+        ctx.text(0, format!("Hello, {}", self.name), None)
+    }
+
+    fn set_prop(&mut self, key: &str, value: serde_json::Value) {
+        if key == "name" {
+            self.name = value.as_str().unwrap_or_default().to_string();
+        }
+    }
+
+    fn supported_props(&self) -> &'static [&'static str] {
+        &["name"]
+    }
+
+    fn supported_events(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn destroy(&mut self) {}
+}
+
+struct GreetingFactory;
+
+impl CustomElementFactory for GreetingFactory {
+    fn element_type(&self) -> &str {
+        "my-greeting"
+    }
+
+    fn create(&self, _id: u64) -> Box<dyn CustomElement> {
+        Box::new(Greeting { name: String::new() })
+    }
+}
+
+#[napi_derive::module_init]
+fn init() {
+    gpuix_native::register_custom_element(|| Box::new(GreetingFactory)).unwrap();
+}
+```
+
+The crate is a `cdylib` with `napi_build::setup()` in its `build.rs`. Take
+`gpuix-native` from the git tag of the `@gpuix/native` version your app
+installs. Cargo also clones the Zed submodule, so the first build takes a while:
+
+```toml
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gpuix-native = { git = "https://github.com/remorses/gpuix", tag = "@gpuix/native@0.12.0" }
+napi = { version = "3", features = ["napi8", "serde-json"] }
+napi-derive = "3"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"
+```
+
+Every export of `@gpuix/native` is still in the built addon. Point the app at
+it:
+
+```bash
+cargo build --release
+cp target/release/libmy_addon.dylib my-addon.node   # .so on Linux, .dll on Windows
+NAPI_RS_NATIVE_LIBRARY_PATH=./my-addon.node bun app.tsx
+```
+
+Then declare the element for TypeScript. Solid apps augment
+`@gpuix/solid/jsx-runtime` the same way.
+
+```ts
+import type { EventPayload, Props } from "@gpuix/react"
+
+declare module "@gpuix/react/jsx-runtime" {
+  namespace JSX {
+    interface IntrinsicElements {
+      "my-greeting": Props & {
+        name?: string
+        onGreet?: (event: EventPayload) => void
+      }
+    }
+  }
+}
+```
+
+Rules:
+
+- **Same GPUIX version on both sides.** The addon replaces the whole native
+  half of `@gpuix/native`. The JavaScript in `@gpuix/native`, `@gpuix/react`
+  and `@gpuix/solid` still comes from npm, and it calls the addon through napi
+  methods and the `applyBatch` protocol, which change between releases. Pin
+  the tag that matches the installed `@gpuix/native` exactly, and rebuild the
+  addon on every GPUIX upgrade. A mismatch fails at run time, not at build time.
+- **Same napi major.** Use `napi` 3 and `napi-derive` 3, like `gpuix-native`.
+  Cargo then links one copy, so the `module_init` and the GPUIX exports share
+  one registry.
+- **One GPUI.** Use `gpuix_native::gpui`, or take `gpui` from the same
+  repository and revision as `gpuix-native`. A second copy of GPUI can't draw
+  into GPUIX's window.
+- **Names contain a `-`**, like DOM custom elements, so they never collide with
+  an element GPUIX adds later. Built-in names are refused.
+- **Register before the first renderer.** Renderers created earlier keep the
+  elements they started with.
+- Props reach `set_prop` as JSON. `custom_surface` applies `style`, hover,
+  accessibility, and the standard mouse events to your root.
+- An element that takes keyboard input owns a GPUI `FocusHandle`. Pass
+  `tabIndex` to put it in the Tab order.
+
+#### Custom events
+
+Any **function** prop named `on` + uppercase is a handler: `onGreet` listens
+for `greet`. List the name in `supported_events`, then emit it with
+`emit_event_full` and put your data in `detail`, which takes any JSON.
+
+```rust
+fn supported_events(&self) -> &'static [&'static str] {
+    &["greet"]
+}
+
+// in render()
+let callback = ctx.event_callback.clone();
+let id = ctx.id;
+el.on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+    gpuix_native::emit_event_full(&callback, id, "greet", |payload| {
+        payload.detail = Some(serde_json::json!({ "name": "world" }));
+    });
+})
+```
+
+```tsx
+<my-greeting onGreet={(event) => console.log(event.detail.name)} />
+```
+
+A value that is not a function stays a normal prop, so `onTop={true}` reaches
+`set_prop("onTop", true)`.
+
 ## Images and icons
 
 `<img>` takes a **filesystem path, data URL, or http(s) URL**. Resolve local
@@ -2874,6 +3605,78 @@ transparent canvas, use `getImageData().data` with the default `'rgba'` format.
 
 The [waveform example](./examples/waveform.tsx) writes BGRA by hand, at 2x.
 
+#### Play a video
+
+The same call plays video. [Mediabunny](https://mediabunny.dev) decodes the
+file through the WebCodecs `VideoDecoder` and `AudioDecoder`, like in a
+browser. Bun and Node have no WebCodecs, so import the
+[`@napi-rs/webcodecs`](https://github.com/Brooooooklyn/webcodecs-node) polyfill
+first. It installs a native implementation on `globalThis`. Each frame is
+copied out as BGRA and uploaded:
+
+```ts
+import '@napi-rs/webcodecs/polyfill' // before Mediabunny decodes anything
+import { ALL_FORMATS, FilePathSource, Input, VideoSampleSink } from 'mediabunny'
+
+const input = new Input({ source: new FilePathSource('clip.mp4'), formats: ALL_FORMATS })
+const track = (await input.getPrimaryVideoTrack())!
+const width = await track.getDisplayWidth()
+const height = await track.getDisplayHeight()
+const bgra = new Uint8Array(width * height * 4)
+
+for await (const sample of new VideoSampleSink(track).samples()) {
+  await sample.copyTo(bgra, { format: 'BGRA' })
+  img.current?.setImagePixels(width, height, bgra, { format: 'bgra' })
+  sample.close()
+  // wait until sample.timestamp on your playback clock
+}
+```
+
+The upload is a CPU copy per frame: about 3 ms for 1080p on an M-series Mac.
+Frames are copied as stored, so rotation metadata (common in phone videos) is
+not applied. There is no zero-copy GPU video surface yet
+([#92](https://github.com/remorses/gpuix/issues/92)).
+
+GPUIX has no audio API. Sound goes through
+[`node-web-audio-api`](https://github.com/ircam-ismm/node-web-audio-api), which
+loads in Bun. Turn each `AudioSample` into an `AudioBuffer` and schedule it on
+the `AudioContext`. Then use `AudioContext.currentTime` as the **one clock** for
+both tracks, so frames wait for the sound and never drift:
+
+```ts
+import { AudioSampleSink } from 'mediabunny'
+import { AudioBuffer, AudioContext } from 'node-web-audio-api'
+
+const ctx = new AudioContext()
+const origin = ctx.currentTime // media time 0 plays at this context time
+
+for await (const sample of new AudioSampleSink(audioTrack).samples()) {
+  const buffer = new AudioBuffer({
+    numberOfChannels: sample.numberOfChannels,
+    length: sample.numberOfFrames,
+    sampleRate: sample.sampleRate,
+  })
+  for (let i = 0; i < sample.numberOfChannels; i++) {
+    const channel = new Float32Array(sample.numberOfFrames)
+    sample.copyTo(channel, { planeIndex: i, format: 'f32-planar' })
+    buffer.copyToChannel(channel, i)
+  }
+  const node = ctx.createBufferSource()
+  node.buffer = buffer
+  node.connect(ctx.destination)
+  node.start(origin + sample.timestamp)
+  sample.close()
+}
+
+// the video loop shows a frame once its timestamp is due on the same clock
+const mediaTime = () => ctx.currentTime - ctx.outputLatency - origin
+```
+
+The [video player example](./examples/video-player.tsx) adds the rest: it
+schedules audio one second ahead, stops queued buffers on pause and seek, drops
+late frames, and draws the controls. On a 720p trailer, the median frame lands
+4 ms behind the sound, well under what a viewer can notice.
+
 ### `<svg>`
 
 `<svg>` uses GPUI's **monochrome icon renderer**. Raw `source` works on desktop
@@ -2951,6 +3754,8 @@ text imports no longer need a runtime flag.
 | Focus | `onFocus` | — |
 | Blur | `onBlur` | — |
 | Scroll | `onScroll` | `deltaX`, `deltaY`, `precise`, `touchPhase`, `modifiers` |
+| Scroll change | `onScrollChange` | `scrollX`, `scrollY` — `overflow: "scroll"` containers, not `<virtual-list>` |
+| Layout | `onLayout` | `width`, `height`, `x`, `y` — `<div>` and `<text>` only |
 | File drop | `onFileDrop` | `paths`, `x`, `y` — Unicode filesystem paths from Finder or the OS |
 | Change | `onChange` | `value` — `<input>` and `<textarea>` only |
 | Submit | `onSubmit` | `value` — `<input>` always, `<textarea>` when `onSubmit` is set |
@@ -2978,9 +3783,44 @@ Put the listener on a **`div`**, **`text`**, **`img`**, **`svg`**, **`input`**,
 </div>
 ```
 
+**`onScroll`** reports wheel input: the delta, before GPUI has applied it.
+**`onScrollChange`** reports the result, after any cause: the wheel, a
+scrollbar drag, `scrollTo`, `scrollIntoView`, or content that shrank under the
+offset. `scrollX` and `scrollY` are the pair `getScrollOffset` returns, 0 at the
+start and negative as the content scrolls. The offset at the first paint is the
+baseline and is not reported. Use `onVisibleRange` on a `<virtual-list>`.
+
+```tsx
+<div
+  style={{ height: 300, overflow: 'scroll' }}
+  onScrollChange={(event) => setStuck((event.scrollY ?? 0) < -80)}
+>
+  {rows}
+</div>
+```
+
+**`onLayout`** is `ResizeObserver` for an element. It fires after the first paint
+that has the listener and again each time the element's **size** changes, with
+its border box: `width` and `height`, and `x` and `y` in window pixels. Moving
+without resizing, as a row does when a list scrolls, fires nothing. Removing the
+listener and adding it back reports the size again. An element with
+`visibility: "hidden"` is not painted, so it reports nothing until it is shown.
+
+```tsx
+<div onLayout={(event) => setWidth(event.width ?? 0)} style={{ flex: 1 }} />
+```
+
+The event arrives after the frame that laid the element out, so a handler that
+sets state paints the new size one frame later. Read it for decisions such as
+which layout to render, not to position something against the element in the
+same frame.
+
 Keyboard and focus listeners create a persistent GPUI `FocusHandle`
 automatically. A listener alone does not put a `div` in the Tab order; add
 `tabIndex={0}` for that. Inputs and textareas already use tab index `0`.
+
+`onMouseLeave` also fires when the pointer leaves the **window** without a final
+move over the element, and the element's `hover` style ends with it.
 
 A node that listens for both `onMouseDown` and `onMouseMove` **captures the
 pointer**, like HTML [`setPointerCapture`](https://developer.mozilla.org/en-US/docs/Web/API/Element/setPointerCapture).
@@ -3051,15 +3891,15 @@ CSS-like styling via the `style` prop:
 >   style, or pad the parent wrapper. The input clips to its own
 >   `borderRadius` automatically.
 
-**Layout:** `display` (`"flex"` | `"grid"`), `flexDirection`, `flexWrap`, `flexGrow`, `flexShrink`, `flexBasis`, `alignItems`, `alignSelf`, `alignContent`, `justifyContent`, `gap`, `rowGap`, `columnGap`, `gridTemplateColumns`, `gridTemplateRows`, `gridColumnMin`, `gridRowMin`
+**Layout:** `display` (`"flex"` | `"grid"`), `flexDirection`, `flexWrap`, `flexGrow`, `flexShrink`, `flexBasis`, `alignItems` (`"start"` | `"center"` | `"end"` | `"stretch"` | `"baseline"`), `alignSelf`, `alignContent`, `justifyContent` (adds `"space-between"`, `"space-around"` and `"space-evenly"`), `gap`, `rowGap`, `columnGap`, `gridTemplateColumns`, `gridTemplateRows`, `gridColumnMin`, `gridRowMin`
 
-**Sizing:** `width`, `height`, `minWidth`, `minHeight`, `maxWidth`, `maxHeight` — accepts pixels (number) or percentages (string like `"100%"`)
+**Sizing:** `width`, `height`, `minWidth`, `minHeight`, `maxWidth`, `maxHeight` — accepts pixels (number) or percentages (string like `"100%"`). `aspectRatio` (width divided by height) sizes whichever axis has no definite size
 
 **Spacing:** `padding`, `paddingTop/Right/Bottom/Left`, `margin`, `marginTop/Right/Bottom/Left`
 
 **Position:** `position` (`"relative"` | `"absolute"` | `"fixed"`), `top`, `right`, `bottom`, `left` — `"fixed"` lays out like `"absolute"`, because GPUI has no scrolling document to be fixed against
 
-**Visual:** `background`, `backgroundColor`, `color`, `opacity`, `cursor`, `pointerEvents`, `borderRadius`, `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomLeftRadius`, `borderBottomRightRadius`, `borderWidth`, `borderTopWidth`, `borderRightWidth`, `borderBottomWidth`, `borderLeftWidth`, `borderColor`, `boxShadow`, `outlineWidth`, `outlineColor`, `outlineOffset`
+**Visual:** `background`, `backgroundColor`, `color`, `opacity`, `cursor`, `pointerEvents`, `borderRadius`, `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomLeftRadius`, `borderBottomRightRadius`, `borderWidth`, `borderTopWidth`, `borderRightWidth`, `borderBottomWidth`, `borderLeftWidth`, `borderColor`, `borderStyle` (`"solid"` | `"dashed"`), `boxShadow`, `outlineWidth`, `outlineColor`, `outlineOffset`
 
 ### Cursors
 
@@ -3150,8 +3990,9 @@ Limited relative-color forms can derive a new color from a base value:
 />
 ```
 
-`boxShadow` accepts one structured shadow. Its fields are `offsetX`, `offsetY`,
-`blurRadius`, `spreadRadius`, and `color`:
+`boxShadow` accepts one structured shadow or an array of them, painted in the
+order given. Its fields are `offsetX`, `offsetY`, `blurRadius`, `spreadRadius`,
+`color`, and `inset`, which draws inside the border box:
 
 ```tsx
 <div
@@ -3163,6 +4004,15 @@ Limited relative-color forms can derive a new color from a base value:
       spreadRadius: 0,
       color: '#00000033',
     },
+  }}
+/>
+
+<div
+  style={{
+    boxShadow: [
+      { offsetX: 0, offsetY: 1, blurRadius: 2, spreadRadius: 0, color: '#0000004d' },
+      { offsetX: 0, offsetY: 0, blurRadius: 0, spreadRadius: 1, color: '#ffffff1a', inset: true },
+    ],
   }}
 />
 ```
@@ -3277,7 +4127,17 @@ like in a browser.
 > </div>
 > ```
 
-> **Note: GPUI defaults text color to black, not white.** Unlike CSS, GPUI does not inherit `color` from parent elements. Every `<text>` element that doesn't set an explicit `color` style will render as black — invisible on dark backgrounds. Always set `color` on your text elements or on a parent `<div>` (which applies `text_color` to all children in that subtree via GPUI's `Styled` trait).
+**Text contrast.** Unstyled text defaults to black. Set `color` on the text or
+on a parent `<div>` for its subtree:
+
+```tsx
+<div style={{ color: '#1F1530', backgroundColor: '#F4F2FAD9' }}>
+  <text>Readable on a light surface</text>
+</div>
+```
+
+On a translucent surface, contrast also depends on what is behind the window.
+Dark text can become hard to read even when its `color` is set correctly.
 
 ## Automation
 
@@ -3311,6 +4171,10 @@ await app.getByTestId('composer').fill('hello gpuix')
 await app.getByTestId('send').click()
 await app.screenshot({ path: 'sent.png' })
 ```
+
+`app.screenshot()` captures GPUI's rendered surface, not the desktop or the
+macOS blur behind a translucent window. For a visual check of transparency and
+contrast, capture the actual macOS window with `screencapture -l <window-id>`.
 
 That is the chat example. The real test lives in
 [`examples/chat.test.tsx`](https://github.com/remorses/gpuix/blob/main/examples/chat.test.tsx).
@@ -3395,17 +4259,38 @@ focused editor contents. `press('enter')` sends one key. `waitFor()` polls until
 exactly one match exists. `textContent()` returns the node's own text plus every
 descendant's, like DOM `textContent`.
 
+**Chained locators** search strict descendants, not the matching parents
+themselves. Overlapping parent roots return each element ID once, in tree
+order. `all()` returns those nodes and `count()` returns their number;
+`element()` rejects zero matches or more than one distinct match.
+
+```ts
+const target = app.getByType('div').getByText('one target')
+await target.count() // 1 when one text node is inside several nested divs
+await target.element() // that one node, not an ambiguous duplicate
+```
+
 ### Mouse, wheel, and drag
 
 | Call | What it does |
 |---|---|
 | `locator.hover()` | Moves the pointer to the center, so hover styles and tooltips fire |
 | `locator.wheel(dx, dy)` | One wheel event over the center |
+| `locator.scrollIntoView()` | Scrolls the nearest scroll parent until this element is visible |
 | `locator.dragBy(dx, dy)` | Presses on the center, travels, releases |
 | `locator.dragTo(target)` | Same, ending on another locator or a `{ x, y }` point |
 | `app.mouse.move / down / up / click` | Raw pointer input in window coordinates |
 | `app.mouse.wheel(target, dx, dy)` | A wheel over a point or a locator |
 | `app.mouse.drag(from, to)` | A drag between two points, two locators, or a mix |
+
+`locator.scrollIntoView()` reaches content below the fold. An off-screen
+element still appears in `all()` and `textContent()` — the tree holds the whole
+hierarchy — but its painted bounds lie outside the window, so `click()` misses
+and `wheel()` over its center lands nowhere. Scroll it into view first, then
+interact. It calls the renderer's `scrollIntoView`, the same walk to the
+nearest scroll parent (and through a `<virtual-list>`'s logical items) that a
+host ref uses, so it works even before the element has painted bounds.
+
 
 A drag sends **interpolated moves**, not one jump, because snapping, live
 previews, and per-move commits only appear when the pointer travels. Pass
@@ -3451,6 +4336,40 @@ await app.captureFrames('review/sidebar', [
   startedAt + 200,
 ])
 ```
+
+### Record a video
+
+`app.recordVideo()` turns the same clock into a **video recorder**. Each frame
+is a screenshot at an exact timestamp, so the result is smooth at any `fps`,
+however long a frame takes to render.
+
+```ts
+const video = await app.recordVideo({ path: 'review/demo.mp4', fps: 60 })
+
+await app.getByTestId('sidebar-collapse').click()
+await video.wait(400)                  // 24 frames of the animation
+
+for (let step = 0; step < 30; step++) {
+  await app.mouse.wheel({ x: 600, y: 400 }, 0, -40)
+  await video.frame()                  // one frame per wheel tick
+}
+
+await video.stop()                     // encode, delete frames, resume the clock
+```
+
+| Call | What it does |
+|---|---|
+| `app.recordVideo({ path, fps })` | Pauses the clock and captures the first frame. `fps` defaults to 60 |
+| `video.frame()` | Advances the clock by `1000 / fps` ms and captures one frame |
+| `video.wait(ms)` | Captures `ms` of video with no input |
+| `video.nowMs` | Clock time of the next frame |
+| `video.stop()` | Encodes with `ffmpeg`, deletes the frames, resumes the clock |
+
+Input between frames lands **instantly**, so move the pointer in small steps
+across frames for a visible glide. The extension picks the codec: `.mp4`
+(H.264, 4:2:0), `.webm` (VP9) or `.gif`. `ffmpeg` must be on `PATH`. Like
+`captureFrames`, it needs Node or Bun; in a browser page use the controlling
+browser tool.
 
 ### Live apps
 
@@ -3643,7 +4562,8 @@ The test renderer uses `VisualTestAppContext` with a `TestDispatcher` for determ
 - [x] Headless Select, Combobox, and Tooltip
 - [x] Native `hover` and `active` styles
 - [x] Window title (`setWindowTitle`)
-- [x] Native window controls (`minimizeWindow`, `zoomWindow`, `toggleFullscreen`)
+- [x] Clipboard text (`writeToClipboard` / `readFromClipboard`)
+- [x] Native window controls (`minimizeWindow`, `zoomWindow`, `toggleFullscreen`, `resizeWindow`, `isFullscreen`)
 - [x] Window chrome (`titlebarTransparent`, `windowBackground`, traffic-light position)
 - [x] macOS menu bar with the standard shortcuts (`appName`)
 - [ ] App-declared menus and menu callbacks

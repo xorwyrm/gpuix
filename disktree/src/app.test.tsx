@@ -15,6 +15,7 @@ import { connectTest } from '@gpuix/react/automation'
 import { createTestRoot, hasNativeTestRenderer } from '@gpuix/react/testing'
 
 import { DisktreeApp, createDisktreeStore } from './app.tsx'
+import { displayPath } from './core.ts'
 
 const describeNative = hasNativeTestRenderer ? describe : describe.skip
 const SHOTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'screenshots')
@@ -46,6 +47,7 @@ describeNative('disktree', () => {
     const store = createDisktreeStore(root)
     await store.rescan()
     const tree = store.get().tree!
+    if (!tree.dir) throw new Error('Expected scanned folder')
     expect(tree.children.map((child) => `${child.name} ${child.category} ${child.reclaim}`)).toMatchInlineSnapshot(`
       [
         "node_modules cache reinstallable",
@@ -73,8 +75,11 @@ describeNative('disktree', () => {
     await app.mouse.click(onBand)
     expect(await name()).toBe('node_modules')
     // Path and free space differ per machine; the rest is fixed by the fixture.
-    const panel = (await app.getByTestId('panel').textContent()).replace(/\/.*?node_modules3/, '…3').replace(/DISK.*/, '')
-    expect(panel).toMatchInlineSnapshot(`"SELECTIONnode_modules…3.5MiBOF SCAN68%FILES3LAST WRITEjust nowKINDCache · reinstallableShow in FinderWORTH A LOOK4.5 MiBnode_modulesreinstallable3.5 MiB.cacheregenerable1.0 MiB"`)
+    const panel = (await app.getByTestId('panel').textContent())
+      .replace(displayPath(path.join(root, 'node_modules')), '…')
+      .replace(/Show in (Finder|Explorer)/, 'Show in File Manager')
+      .replace(/DISK.*/, '')
+    expect(panel).toMatchInlineSnapshot(`"SELECTIONnode_modules…3.5MiBOF SCAN68%FILES3LAST WRITEjust nowKINDCache · reinstallableShow in File ManagerWORTH A LOOK4.5 MiBnode_modulesreinstallable3.5 MiB.cacheregenerable1.0 MiB"`)
     expect(await app.getByTestId('crumb-0').textContent()).toBe('node_modules')
     await app.screenshot({ path: path.join(SHOTS, 'node-modules.png') })
 

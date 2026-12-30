@@ -1,16 +1,16 @@
 diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
-index bb5f9f7..2f233ca 100644
+index 62c9cdb..c8c024b 100644
 --- a/crates/gpui/src/elements/list.rs
 +++ b/crates/gpui/src/elements/list.rs
-@@ -1304,6 +1304,7 @@ impl StateInner {
+@@ -1342,6 +1342,7 @@ impl StateInner {
                  _ => {}
              }
  
 +            let was_following = self.follow_state.is_following();
              let mut layout_response = self.layout_items(
-                 Some(bounds.size.width),
+                 Some(content_width),
                  bounds.size.height,
-@@ -1313,6 +1314,17 @@ impl StateInner {
+@@ -1351,6 +1352,17 @@ impl StateInner {
                  cx,
              );
  

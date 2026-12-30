@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -151,31 +152,46 @@ pub fn track_own_bounds<E: gpui::InteractiveElement>(el: E, id: u64) -> E {
     el.on_painted(move |bounds, window, _| record_bounds(id, bounds, window))
 }
 
-/// Record this element's padding box as it paints, as `bounds_tracker` does,
-/// without adding an element. Every `<div>` and `<text>` carried a tracker
-/// child, which doubled the elements each frame laid out and painted.
-/// `border` is the element's border widths: the padding box is the border box
-/// inset by them, which is where the tracker's absolute child sat.
-pub fn track_padding_bounds<E: gpui::InteractiveElement>(
+/// Record a host element's painted box, and its selection-start region, for
+/// automation and text selection.
+///
+/// The element reports its own box through `on_painted`, so tracking it adds
+/// nothing to the tree. The previous `bounds_tracker` child doubled the number
+/// of nodes gpui laid out, prepainted and painted for every `<div>` and
+/// `<text>`.
+///
+/// gpui paints nothing for `visibility: hidden`, not the element and not its
+/// children, so a hidden element reports no box and fires no `onLayout`. A
+/// canvas child cannot work around that: it is never painted either.
+///
+/// The box is the border box, which is what a DOM `getBoundingClientRect`
+/// reports. `bounds_tracker` fills the padding box instead.
+///
+/// `report` sees the painted box right after it is recorded. `on_painted`
+/// takes one listener, so the paint-driven events share this one.
+pub fn track_host_bounds<E>(
     el: E,
     id: u64,
-    border: gpui::Edges<Pixels>,
     selection_start: Option<bool>,
-) -> E {
-    el.on_painted(move |bounds, window, _| {
-        let bounds = Bounds::from_corners(
-            gpui::point(bounds.left() + border.left, bounds.top() + border.top),
-            gpui::point(
-                bounds.right() - border.right,
-                bounds.bottom() - border.bottom,
-            ),
-        );
+    report: Option<PaintReporter>,
+) -> E
+where
+    E: gpui::InteractiveElement,
+{
+    el.on_painted(move |bounds, window, cx| {
         record_bounds(id, bounds, window);
         if let Some(selectable) = selection_start {
             crate::text::record_start_region(bounds, selectable);
         }
+        if let Some(report) = &report {
+            report(bounds, cx);
+        }
     })
 }
+
+/// Called with an element's painted box on every paint, from inside paint. It
+/// is how `onLayout` and `onScrollChange` see what the frame produced.
+pub type PaintReporter = Rc<dyn Fn(Bounds<Pixels>, &mut App)>;
 
 /// Record `id`'s painted box against the view painting it.
 pub fn record_bounds(id: u64, bounds: Bounds<Pixels>, window: &Window) {
@@ -204,6 +220,66 @@ pub fn all_bounds() -> HashMap<u64, ElementBounds> {
             .filter_map(|&id| registry.get(id).map(|bounds| (id, bounds)))
             .collect()
     })
+}
+
+/// What the last completed paint produced, readable from any thread.
+///
+/// `BOUNDS` is thread-local to the thread that paints. On Windows and Linux
+/// that is the UI thread, so the JS thread used to ask it for a bounds read
+/// through a UI command and wait a frame for the answer. If the UI thread was
+/// blocked, for example by a native file dialog, the read timed out. The UI
+/// thread publishes the finished frame here instead, so reads never wait on it.
+#[derive(Default)]
+struct PaintedFrame {
+    bounds: HashMap<u64, ElementBounds>,
+    viewport: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Default)]
+pub struct SharedPaintedFrame(Arc<Mutex<PaintedFrame>>);
+
+// macOS reads BOUNDS directly, so only Windows and Linux call these.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl SharedPaintedFrame {
+    fn publish(&self, bounds: HashMap<u64, ElementBounds>, viewport: gpui::Size<Pixels>) {
+        let mut frame = self.0.lock().unwrap();
+        frame.bounds = bounds;
+        frame.viewport = Some((
+            f64::from(f32::from(viewport.width)),
+            f64::from(f32::from(viewport.height)),
+        ));
+    }
+
+    pub fn bounds(&self, id: u64) -> Option<ElementBounds> {
+        self.0.lock().unwrap().bounds.get(&id).copied()
+    }
+
+    pub fn all_bounds(&self) -> HashMap<u64, ElementBounds> {
+        self.0.lock().unwrap().bounds.clone()
+    }
+
+    /// `None` until the first frame has painted.
+    pub fn viewport(&self) -> Option<(f64, f64)> {
+        self.0.lock().unwrap().viewport
+    }
+}
+
+/// Publishes the finished frame to `frame`. Keep it as a child of the root.
+///
+/// It is deferred with the highest priority so it paints after every other
+/// deferred draw, such as `<anchored>`, which records bounds during its own
+/// paint. Publishing from an ordinary trailing child would miss those.
+pub fn bounds_frame_publish(frame: SharedPaintedFrame) -> impl IntoElement {
+    gpui::deferred(
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| frame.publish(all_bounds(), window.viewport_size()),
+        )
+        .absolute()
+        .w(px(0.0))
+        .h(px(0.0)),
+    )
+    .with_priority(usize::MAX)
 }
 
 pub fn bounds_tracker(id: u64, selection_start: Option<bool>) -> impl IntoElement {

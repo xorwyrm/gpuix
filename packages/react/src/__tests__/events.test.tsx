@@ -19,12 +19,97 @@ import { createTestRoot, hasNativeTestRenderer } from "../testing"
 import { startFrameLoop } from "../reconciler/renderer.js"
 import { motion } from "../index"
 import type { EventPayload } from "@gpuix/native"
-import { expectScreenshotsDiffer, SHOTS_DIR } from "./test-utils"
+import { expectScreenshotsDiffer, expectScreenshotsEqual, SHOTS_DIR } from "./test-utils"
 
 // All tests require the native GPUI test renderer (cargo build with test-support).
 const describeNative = hasNativeTestRenderer ? describe : describe.skip
 
 describe("frame loop", () => {
+  it.skipIf(process.platform !== "darwin")(
+    "drives the frame loop from real display-link wakes without blocking I/O",
+    () => {
+      const script = [
+        'import { readFile } from "node:fs/promises"',
+        'import { GpuixRenderer } from "@gpuix/native"',
+        'import { startFrameLoop } from "@gpuix/native/runtime"',
+        "const renderer = new GpuixRenderer(() => {})",
+        "renderer.init({ focus: false })",
+        "let wakes = 0",
+        "let finish",
+        "const frames = new Promise((resolve) => {",
+        "  finish = resolve",
+        "})",
+        "const loop = startFrameLoop({",
+        "  requiresTick: () => renderer.requiresTick(),",
+        "  tick: () => renderer.tick(),",
+        "  setFrameWakeCallback: (callback) => renderer.setFrameWakeCallback(callback && (() => {",
+        "    callback()",
+        "    if (++wakes === 3) finish()",
+        "  })),",
+        "})",
+        "await Promise.all([frames, readFile('package.json')])",
+        "loop.stop()",
+        "console.log(JSON.stringify({ wakes }))",
+        "process.exit(0)",
+      ].join("\n")
+      for (const command of ["bun", "node"]) {
+        const result = spawnSync(command, ["--input-type=module", "-e", script], {
+          encoding: "utf8",
+          timeout: 5_000,
+        })
+        expect(result.status, result.stderr || result.error?.message).toBe(0)
+        expect(JSON.parse(result.stdout.trim())).toEqual({ wakes: 3 })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== "darwin")(
+    "uses the occluded-window fallback and keeps replacement loops registered",
+    () => {
+      const script = [
+        'import { GpuixRenderer } from "@gpuix/native"',
+        'import { startFrameLoop } from "@gpuix/native/runtime"',
+        "const renderer = new GpuixRenderer(() => {})",
+        "renderer.init({ focus: false, show: false })",
+        "let clears = 0",
+        "let ticks = 0",
+        "let nextTick",
+        "const host = {",
+        "  requiresTick: () => renderer.requiresTick(),",
+        "  tick: () => {",
+        "    const running = renderer.tick()",
+        "    ticks++",
+        "    nextTick?.()",
+        "    return running",
+        "  },",
+        "  setFrameWakeCallback: (callback) => {",
+        "    if (callback === null) clears++",
+        "    return renderer.setFrameWakeCallback(callback)",
+        "  },",
+        "}",
+        "const started = performance.now()",
+        "const first = startFrameLoop(host)",
+        "await new Promise((resolve) => { nextTick = resolve })",
+        "first.stop()",
+        "nextTick = undefined",
+        "const second = startFrameLoop(host)",
+        "first.stop()",
+        "await new Promise((resolve) => { nextTick = resolve })",
+        "second.stop()",
+        "console.log(JSON.stringify({ ticks, clears, elapsedMs: performance.now() - started }))",
+        "process.exit(0)",
+      ].join("\n")
+      const result = spawnSync("bun", ["-e", script], {
+        encoding: "utf8",
+        timeout: 5_000,
+      })
+      expect(result.status, result.stderr || result.error?.message).toBe(0)
+      const { ticks, clears, elapsedMs } = JSON.parse(result.stdout.trim())
+      expect({ ticks, clears }).toEqual({ ticks: 4, clears: 2 })
+      expect(elapsedMs).toBeGreaterThanOrEqual(180)
+    },
+  )
+
   it.skipIf(process.platform !== "darwin")(
     "returns control to JavaScript while AppKit is idle",
     () => {
@@ -127,7 +212,7 @@ describe("frame loop", () => {
   it("keeps ticking until a later false, then exits once", async () => {
     let ticks = 0
     let terminated = 0
-    const loop = startFrameLoop(
+    await new Promise<void>((resolve) => startFrameLoop(
       {
         requiresTick: () => true,
         tick: () => {
@@ -139,13 +224,12 @@ describe("frame loop", () => {
         frameMs: 5,
         onTerminated: () => {
           terminated += 1
+          resolve()
         },
       },
-    )
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    ))
     expect(ticks).toBe(3)
     expect(terminated).toBe(1)
-    loop.stop()
   })
 
   it("keeps pumping after tick throws", async () => {
@@ -430,6 +514,59 @@ describeNative("events", () => {
           "not hovered",
         ]
       `)
+    })
+  })
+
+  describe("pointer leaving the window", () => {
+    it("fires mouseLeave without a final mouse move", () => {
+      const log: string[] = []
+      testRoot.render(
+        <div
+          style={{ width: 200, height: 100 }}
+          onMouseEnter={() => log.push("enter")}
+          onMouseLeave={() => log.push("leave")}
+        />
+      )
+
+      testRoot.renderer.nativeSimulateMouseMove(50, 50)
+      expect(log).toEqual(["enter"])
+
+      // The platform reports the exit at the window edge, not a move outside.
+      testRoot.renderer.nativeSimulateMouseExit(199, 50)
+      expect(log).toEqual(["enter", "leave"])
+
+      testRoot.renderer.nativeSimulateMouseMove(60, 50)
+      expect(log).toEqual(["enter", "leave", "enter"])
+    })
+
+    it("drops the hover style too", () => {
+      testRoot.render(
+        <div style={{ width: "100%", height: "100%", backgroundColor: "#11111b" }}>
+          <div
+            style={{
+              width: 200,
+              height: 100,
+              backgroundColor: "#1e1e2e",
+              hover: { backgroundColor: "#f38ba8" },
+            }}
+          />
+        </div>
+      )
+      fs.mkdirSync(SHOTS_DIR, { recursive: true })
+      const idle = `${SHOTS_DIR}/pointer-exit-idle.png`
+      const hovered = `${SHOTS_DIR}/pointer-exit-hovered.png`
+      const exited = `${SHOTS_DIR}/pointer-exit-exited.png`
+      for (const file of [idle, hovered, exited]) fs.rmSync(file, { force: true })
+
+      testRoot.renderer.nativeSimulateMouseMove(1200, 700)
+      testRoot.renderer.captureScreenshot(idle)
+      testRoot.renderer.nativeSimulateMouseMove(100, 50)
+      testRoot.renderer.captureScreenshot(hovered)
+      expectScreenshotsDiffer(idle, hovered)
+
+      testRoot.renderer.nativeSimulateMouseExit(199, 50)
+      testRoot.renderer.captureScreenshot(exited)
+      expectScreenshotsEqual(idle, exited)
     })
   })
 

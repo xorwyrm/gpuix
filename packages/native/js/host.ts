@@ -100,6 +100,8 @@ export interface BoxShadow {
   blurRadius: number
   spreadRadius: number
   color: string
+  /** Draw inside the border box, like CSS `inset`. */
+  inset?: boolean
 }
 
 export interface LinearGradientStop {
@@ -177,7 +179,12 @@ export interface StyleDesc {
   borderTopRightRadius?: number
   borderBottomLeftRadius?: number
   borderBottomRightRadius?: number
-  boxShadow?: BoxShadow
+  /** One shadow, or a list painted in the order given. */
+  boxShadow?: BoxShadow | BoxShadow[]
+  /** Applies to every side. */
+  borderStyle?: "solid" | "dashed"
+  /** Width divided by height. Fills in whichever axis has no definite size. */
+  aspectRatio?: number
   /** CSS `outline`: a line outside the border box. Takes no layout space, so it
    *  can appear on focus without moving anything. Width defaults to 1. */
   outlineWidth?: number
@@ -198,6 +205,12 @@ export interface StyleDesc {
   overflow?: string
   overflowX?: string
   overflowY?: string
+  /** Colour of the scrollbar thumb. Setting it paints a native thumb over a container
+   *  that scrolls (`overflow: "scroll"`), on each axis that has more to show. The
+   *  thumb follows the scroll offset in the frame it paints, and takes no pointer input. */
+  scrollbarColor?: string
+  /** Thickness of that thumb in px. Defaults to 6. */
+  scrollbarWidth?: number
 
   cursor?: CursorValue
   /** `"auto"` blocks hits behind this element **and its wheel**. `"none"` never
@@ -242,6 +255,9 @@ export type ElementType =
   | "diff"
   | "markdown"
   | "virtual-list"
+  /** A native element another crate added with `register_custom_element`.
+   *  Those names always contain a `-`. */
+  | `${string}-${string}`
 
 // ── Theme ────────────────────────────────────────────────────────────
 
@@ -357,7 +373,7 @@ export interface HighlightSpec {
    */
   query?: string
   caseSensitive?: boolean
-  /** Only match when neither neighbour is alphanumeric or `_`. */
+  /** Only match when neither neighbour is Unicode Alphabetic, a number, a mark, or `_`. */
   wholeWord?: boolean
   /**
    * Explicit `[start, end)` pairs in UTF-16 code units, the units `indexOf` and
@@ -396,6 +412,10 @@ export interface HighlightSpec {
 // Props passed to elements.
 // Element IDs are auto-generated numeric IDs (not user-settable).
 // Framework adapters add their own children, key, and ref fields.
+
+/** Value an `aria-*` custom prop may carry, before the native mapper validates it. */
+export type AriaPropValue = string | number | boolean | undefined
+
 export interface HostProps {
   style?: StyleDesc
 
@@ -423,6 +443,24 @@ export interface HostProps {
 
   // ── Scroll events ──────────────────────────────────────────────
   onScroll?: (event: EventPayload) => void
+
+  /**
+   * The scroll offset of a `overflow: "scroll"` element changed, however it
+   * moved: wheel, scrollbar drag, `scrollTo`, `scrollIntoView`. `scrollX` and
+   * `scrollY` are the pair `getScrollOffset` returns: 0 at the start and
+   * negative as the content scrolls. The position at the first paint is not
+   * reported, only movement after it. Not for `<virtual-list>`; use
+   * `onVisibleRange`.
+   */
+  onScrollChange?: (event: EventPayload) => void
+
+  // ── Layout events ──────────────────────────────────────────────
+  /**
+   * The element's border box, reported after the first paint and each time its
+   * size changes: `width` and `height`, plus `x` and `y` in window coordinates.
+   * Moving without resizing reports nothing. Supported on `div` and `text`.
+   */
+  onLayout?: (event: EventPayload) => void
 
   // ── File drop (Finder / OS paths) ───────────────────────────────
   onFileDrop?: (event: EventPayload) => void
@@ -477,6 +515,11 @@ export interface HostProps {
   "aria-valuetext"?: string
   /** Heading level, 1-based. */
   "aria-level"?: number
+  /**
+   * Any other ARIA attribute. The native mapper in `accessibility.rs` is the
+   * only list of supported names (README "Accessibility"); it ignores the rest.
+   */
+  [aria: `aria-${string}`]: AriaPropValue
   /** Stable locator id for automation. */
   testId?: string
   /** Internal native animation description used by motion components. */
@@ -506,13 +549,8 @@ export type VirtualListShared = {
   overdraw?: number
   onVisibleRange?: (event: EventPayload) => void
   role?: string
-  "aria-label"?: string
-  "aria-description"?: string
-  "aria-id"?: string
-  "aria-expanded"?: boolean
-  "aria-selected"?: boolean
-  "aria-valuetext"?: string
-  "aria-level"?: number
+  /** Any `aria-*` attribute; see `HostProps`. */
+  [aria: `aria-${string}`]: AriaPropValue
   testId?: string
 }
 
@@ -668,6 +706,7 @@ export type NativeRenderer = MutationHost &
       | "setWindowKeyEvents"
       | "setWindowSelectionChange"
       | "getElementBounds"
+      | "getElementsAt"
       | "scrollTo"
       | "scrollToItem"
       | "scrollIntoView"
@@ -681,11 +720,20 @@ export type NativeRenderer = MutationHost &
       | "getWindowSize"
       | "getWindowInsets"
       | "setWindowTitle"
+      | "notify"
+      | "dismissNotification"
+      | "setAppIdentity"
+      | "onNotificationResponse"
+      | "writeToClipboard"
+      | "readFromClipboard"
+      | "registerFont"
       | "promptForPaths"
       | "activateWindow"
       | "minimizeWindow"
       | "zoomWindow"
       | "toggleFullscreen"
+      | "resizeWindow"
+      | "isFullscreen"
       | "setDebugFrameOverlay"
       | "getDebugFrameOverlay"
       | "cycleDebugFrameOverlay"

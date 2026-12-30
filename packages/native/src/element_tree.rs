@@ -23,8 +23,8 @@ pub struct EventPayload {
     /// Numeric element ID (matches the ID assigned in JS via createElement).
     pub element_id: f64,
 
-    /// Event type string — matches the key used in EVENT_PROPS on the JS side.
-    /// e.g. "click", "mouseDown", "mouseEnter", "keyDown", "scroll", etc.
+    /// Event type string. The JS handler prop is `on` + this name capitalized:
+    /// "click" → `onClick`, "mouseDown" → `onMouseDown`.
     pub event_type: String,
 
     // ── Mouse position ───────────────────────────────────────────────
@@ -113,6 +113,16 @@ pub struct EventPayload {
     /// Exclusive end of the visible logical range. Populated for: visibleRange.
     pub end_index: Option<f64>,
 
+    /// Border-box size of the element, in pixels. With `x` and `y`, its position
+    /// in window coordinates. Populated for: layout.
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+
+    /// Scroll offset of the element, the pair `getScrollOffset` returns: 0 at the
+    /// start and negative as the content moves. Populated for: scrollChange.
+    pub scroll_x: Option<f64>,
+    pub scroll_y: Option<f64>,
+
     /// Matches found by this element's `highlight` prop. Counted once per match
     /// even when it is split across several painted runs, and it counts every
     /// retained match, not only the ones currently on screen.
@@ -126,6 +136,10 @@ pub struct EventPayload {
     /// Absolute filesystem paths from a Finder / OS file drop.
     /// Populated for: fileDrop.
     pub paths: Option<Vec<String>>,
+
+    /// Any JSON value, like the DOM's `CustomEvent.detail`. For elements added
+    /// with `register_custom_element`, whose data fits no field above.
+    pub detail: Option<serde_json::Value>,
 
     // ── Modifiers ────────────────────────────────────────────────────
     pub modifiers: Option<EventModifiers>,
@@ -156,9 +170,14 @@ impl Default for EventPayload {
             new_line: None,
             start_index: None,
             end_index: None,
+            width: None,
+            height: None,
+            scroll_x: None,
+            scroll_y: None,
             match_count: None,
             motion_generation: None,
             paths: None,
+            detail: None,
             modifiers: None,
         }
     }

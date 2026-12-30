@@ -207,6 +207,9 @@ pub struct TestGpuixRenderer {
     /// Same handle GpuixView paints against, so tests can assert on the live
     /// selection after simulating a drag.
     selection: crate::text::SharedSelection,
+    /// Published the way the Windows/Linux `GpuixRenderer` publishes, so tests
+    /// can check what its JS-thread reads would see.
+    painted_frame: crate::automation::SharedPaintedFrame,
 }
 
 #[napi]
@@ -230,6 +233,8 @@ impl TestGpuixRenderer {
         let callback_clone = event_callback.clone();
         let selection = crate::text::SharedSelection::default();
         let selection_clone = selection.clone();
+        let painted_frame = crate::automation::SharedPaintedFrame::default();
+        let painted_frame_clone = painted_frame.clone();
 
         let platform = gpui_platform::current_platform(false);
         let mut cx = gpui::VisualTestAppContext::new(platform);
@@ -243,12 +248,14 @@ impl TestGpuixRenderer {
         let window_handle = cx
             .open_offscreen_window(window_size, |_window, app| {
                 app.new(|_cx| {
-                    GpuixView::new(
+                    let mut view = GpuixView::new(
                         tree_clone,
                         callback_clone,
                         "GPUIX Test".to_string(),
                         selection_clone,
-                    )
+                    );
+                    view.painted_frame = Some(painted_frame_clone);
+                    view
                 })
             })
             .map_err(|e| Error::from_reason(format!("Failed to open test window: {}", e)))?;
@@ -284,6 +291,7 @@ impl TestGpuixRenderer {
             tree,
             events,
             selection,
+            painted_frame,
         })
     }
 
@@ -451,6 +459,24 @@ impl TestGpuixRenderer {
                 },
             );
 
+            Ok(())
+        })
+    }
+
+    /// Simulate the pointer leaving the window, as the platform reports it when
+    /// the cursor crosses the window edge: there is no final mouse move.
+    #[napi]
+    pub fn simulate_mouse_exit(&self, x: f64, y: f64) -> Result<()> {
+        with_test_state(|cx, window, _view| {
+            simulate_event_with_view_lease(
+                cx,
+                window,
+                gpui::MouseExitEvent {
+                    position: gpui::point(gpui::px(x as f32), gpui::px(y as f32)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                },
+            );
             Ok(())
         })
     }
@@ -707,6 +733,24 @@ impl TestGpuixRenderer {
         self.selection.lock().clear();
     }
 
+    /// Write text to the clipboard, exactly as `GpuixRenderer` does.
+    ///
+    /// `VisualTestPlatform` keeps this clipboard in memory, so a test never
+    /// replaces the developer's system clipboard.
+    #[napi]
+    pub fn write_to_clipboard(&self, text: String) -> Result<()> {
+        with_test_state(|cx, _window, _view| {
+            cx.update(move |cx| crate::clipboard::write_text(cx, text));
+            Ok(())
+        })
+    }
+
+    /// Read the clipboard's text, or null when it holds no text at all.
+    #[napi]
+    pub fn read_from_clipboard(&self) -> Result<Option<String>> {
+        with_test_state(|cx, _window, _view| Ok(cx.update(|cx| crate::clipboard::read(cx))))
+    }
+
     /// Syntax-cache counters as `[hits, misses, documents]`.
     ///
     /// GPUIX rebuilds its whole element tree every frame, so a `<code>` block
@@ -878,6 +922,20 @@ impl TestGpuixRenderer {
             let view = view.clone();
             cx.update_window(window, |_, window, app| {
                 view.update(app, |view, cx| view.set_encoded_image(id, bytes, window, cx))
+            })
+            .map_err(|e| Error::from_reason(e.to_string()))?
+            .map_err(Error::from_reason)
+        })
+    }
+
+    /// Make the fonts in a TrueType or OpenType file usable by `fontFamily`.
+    #[napi]
+    pub fn register_font(&self, data: Buffer) -> Result<()> {
+        let bytes = data.to_vec();
+        with_test_state(|cx, window, view| {
+            let view = view.clone();
+            cx.update_window(window, |_, window, app| {
+                view.update(app, |view, cx| view.register_font(bytes, window, cx))
             })
             .map_err(|e| Error::from_reason(e.to_string()))?
             .map_err(Error::from_reason)
@@ -1066,7 +1124,7 @@ impl TestGpuixRenderer {
         Ok(tree
             .elements
             .get(&id)
-            .map(|e| e.events.contains(&event_type))
+            .map(|e| e.events().contains(&event_type))
             .unwrap_or(false))
     }
 
@@ -1118,6 +1176,33 @@ impl TestGpuixRenderer {
         let id = to_element_id(id)?;
         self.flush()?;
         Ok(crate::automation::get_bounds(id).map(crate::renderer::ElementBounds::from_painted))
+    }
+
+    /// Bounds from the frame the view last published, without painting a new
+    /// one. This is what `GpuixRenderer.getElementBounds` returns on Windows
+    /// and Linux.
+    #[napi]
+    pub fn get_published_element_bounds(
+        &self,
+        id: f64,
+    ) -> Result<Option<crate::renderer::ElementBounds>> {
+        let id = to_element_id(id)?;
+        Ok(self
+            .painted_frame
+            .bounds(id)
+            .map(crate::renderer::ElementBounds::from_painted))
+    }
+
+    /// Ids under the window point, topmost first. See the live renderer.
+    #[napi]
+    pub fn get_elements_at(&self, x: f64, y: f64) -> Result<Vec<f64>> {
+        self.flush()?;
+        let tree = self.tree.lock().unwrap();
+        Ok(tree
+            .elements_at(x, y, &crate::automation::get_bounds)
+            .into_iter()
+            .map(|id| id as f64)
+            .collect())
     }
 
     #[napi]
